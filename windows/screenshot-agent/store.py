@@ -27,6 +27,20 @@ class Store:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(captures)")}
             if "caption_jpeg" not in columns:
                 db.execute("ALTER TABLE captures ADD COLUMN caption_jpeg BLOB")
+            # Meeting audio. Rows stay unconfirmed until the start popup is
+            # answered yes or left alone; only confirmed rows are ever sent.
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS audio_segments (
+                    id TEXT PRIMARY KEY, device_id TEXT NOT NULL, started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL, wav BLOB NOT NULL, rms TEXT NOT NULL,
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+                    error TEXT, created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS audio_retry ON audio_segments(confirmed, retry_at, created);
+            """)
+        # A recording nobody confirmed before the app stopped was never agreed to.
+        self.discard_unconfirmed_audio()
 
     @contextmanager
     def connect(self):
@@ -74,8 +88,40 @@ class Store:
     def stats(self):
         with self.connect() as db:
             row = db.execute("SELECT COUNT(*) AS pending, COALESCE(SUM(LENGTH(png)),0)+COALESCE(SUM(LENGTH(jpeg)),0)+COALESCE(SUM(LENGTH(caption_jpeg)),0) AS bytes, SUM(error IS NOT NULL) AS errors FROM captures").fetchone()
-            return dict(row)
+            audio = db.execute("SELECT COUNT(*) FROM audio_segments").fetchone()[0]
+            return dict(row, audio_pending=audio)
 
     def retry_now(self):
         with self.connect() as db:
             db.execute("UPDATE captures SET retry_at=0")
+            db.execute("UPDATE audio_segments SET retry_at=0")
+
+    def add_audio(self, device_id, started_at, ended_at, wav, rms, confirmed):
+        record_id = "pca_" + uuid.uuid4().hex
+        with self.connect() as db:
+            db.execute("INSERT INTO audio_segments(id,device_id,started_at,ended_at,wav,rms,confirmed,created) VALUES(?,?,?,?,?,?,?,?)",
+                       (record_id, device_id, started_at, ended_at, wav, rms, int(confirmed), time.time()))
+        return record_id
+
+    def confirm_audio(self):
+        with self.connect() as db:
+            db.execute("UPDATE audio_segments SET confirmed=1 WHERE confirmed=0")
+
+    def discard_unconfirmed_audio(self):
+        with self.connect() as db:
+            return db.execute("DELETE FROM audio_segments WHERE confirmed=0").rowcount
+
+    def next_audio(self):
+        with self.connect() as db:
+            return db.execute("SELECT * FROM audio_segments WHERE confirmed=1 AND retry_at<=? ORDER BY created LIMIT 1",
+                              (time.time(),)).fetchone()
+
+    def acknowledge_audio(self, record_id):
+        with self.connect() as db:
+            db.execute("DELETE FROM audio_segments WHERE id=?", (record_id,))
+
+    def failed_audio(self, record_id, attempts, error):
+        delay = min(3600, 5 * 2 ** min(attempts, 10))
+        with self.connect() as db:
+            db.execute("UPDATE audio_segments SET attempts=attempts+1,retry_at=?,error=? WHERE id=?",
+                       (time.time() + delay, error[:200], record_id))

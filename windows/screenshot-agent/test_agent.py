@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -7,12 +8,13 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageDraw, ImageFont
 import capture
 import config
 from store import Store
-from transport import multipart, upload
+from transport import multipart, upload, upload_segment
 
 
 class OutboxTests(unittest.TestCase):
@@ -202,6 +204,105 @@ class OutboxTests(unittest.TestCase):
         with self.assertRaises(ValueError): config.validate(configured)
         configured["endpoint"] = "http://127.0.0.1:8787"
         config.validate(configured)
+
+
+class FakeServer:
+    """An opener that answers /health with `health` and records every request."""
+
+    def __init__(self, health, receipt=None):
+        self.health, self.receipt, self.requests = health, receipt, []
+
+    def open(self, req, **kwargs):
+        self.requests.append(req)
+        body = self.health if req.get_method() == "GET" else self.receipt(req)
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self, *args): return json.dumps(body).encode()
+        return Response()
+
+
+class AudioOutboxTests(unittest.TestCase):
+    config = dict(endpoint="http://localhost:8787", access_id="", token="test")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.store = Store(self.directory)
+
+    def add(self, confirmed=True, device="pc-0123456789abcdef-mic"):
+        return self.store.add_audio(device, "2026-10-21T10:00:00.000+09:00", "2026-10-21T10:01:00.000+09:00",
+                                    b"RIFFwav", "ICAg", confirmed)
+
+    def test_audio_id_is_accepted_by_the_server(self):
+        self.assertRegex(self.add(), r"^pca_[0-9a-f]{32}$")
+
+    def test_unconfirmed_audio_is_never_sent(self):
+        self.add(confirmed=False)
+        self.assertIsNone(self.store.next_audio())
+        self.assertEqual(self.store.stats()["audio_pending"], 1)
+
+    def test_confirm_then_send_then_acknowledge_removes(self):
+        record_id = self.add(confirmed=False)
+        self.store.confirm_audio()
+        row = self.store.next_audio()
+        self.assertEqual(row["id"], record_id)
+        self.store.acknowledge_audio(record_id)
+        self.assertIsNone(self.store.next_audio())
+        self.assertEqual(self.store.stats()["audio_pending"], 0)
+
+    def test_failed_send_is_delayed_and_kept(self):
+        record_id = self.add()
+        self.store.failed_audio(record_id, 0, "送信HTTP 500")
+        self.assertIsNone(self.store.next_audio())
+        self.store.retry_now()
+        self.assertEqual(self.store.next_audio()["error"], "送信HTTP 500")
+
+    def test_discard_removes_only_unconfirmed(self):
+        kept = self.add(confirmed=True)
+        self.add(confirmed=False)
+        self.assertEqual(self.store.discard_unconfirmed_audio(), 1)
+        self.assertEqual(self.store.next_audio()["id"], kept)
+        self.assertEqual(self.store.stats()["audio_pending"], 1)
+
+    def test_leftover_unconfirmed_is_discarded_on_open(self):
+        self.add(confirmed=False)
+        kept = self.add(confirmed=True)
+        reopened = Store(self.directory)
+        self.assertEqual(reopened.stats()["audio_pending"], 1)
+        self.assertEqual(reopened.next_audio()["id"], kept)
+
+    def test_old_server_never_receives_audio_bytes(self):
+        self.add()
+        server = FakeServer({"ok": True, "desktop_upload": 1})
+        with self.assertRaisesRegex(RuntimeError, "未対応"):
+            upload_segment(self.config, self.store.next_audio(), server)
+        self.assertEqual([r.get_method() for r in server.requests], ["GET"])
+
+    def test_segment_receipt_must_match(self):
+        self.add()
+        server = FakeServer({"ok": True, "desktop_audio": 1}, lambda req: {"segment_id": "other"})
+        with self.assertRaises(RuntimeError):
+            upload_segment(self.config, self.store.next_audio(), server)
+
+    def test_segment_query_carries_device_rms_and_sha(self):
+        record_id = self.add()
+        server = FakeServer({"ok": True, "desktop_audio": 1}, lambda req: {"segment_id": record_id, "status": "pending"})
+        upload_segment(self.config, self.store.next_audio(), server)
+        put = server.requests[1]
+        url = urlparse(put.full_url)
+        query = parse_qs(url.query)
+        self.assertEqual(put.get_method(), "PUT")
+        self.assertEqual(url.path, "/v1/segments/" + record_id)
+        self.assertEqual(put.data, b"RIFFwav")
+        self.assertEqual(put.get_header("Content-type"), "audio/wav")
+        self.assertEqual(put.get_header("Authorization"), "Bearer test")
+        self.assertEqual({k: v[0] for k, v in query.items()}, dict(
+            started_at="2026-10-21T10:00:00.000+09:00", ended_at="2026-10-21T10:01:00.000+09:00",
+            device_id="pc-0123456789abcdef-mic", codec="wav", sample_rate="16000", channels="1", rms="ICAg",
+            sha256=hashlib.sha256(b"RIFFwav").hexdigest()))
 
 
 class MaskTests(unittest.TestCase):
