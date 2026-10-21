@@ -1148,6 +1148,7 @@ async function talkVolume(env: Env, url: URL): Promise<Response> {
                   AND speech_ratio >= ?4 THEN 1 ELSE 0 END) AS spoken
        FROM segments
       WHERE kind = 'lifelog' AND started_epoch >= ?1
+        AND device_id NOT LIKE 'pc-%'  -- PC の会議録音は同じ分を2本持つので数えない
       GROUP BY day_index
       ORDER BY day_index ASC`,
   )
