@@ -111,7 +111,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
-      return json({ ok: true, desktop_upload: 1 });
+      return json({ ok: true, desktop_upload: 1, desktop_audio: 1 });
     }
 
     const denied = await authorise(request, env, url);
@@ -398,6 +398,8 @@ const DEVICE_ROUTES: Array<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/v1\/cue$/ },
 ];
 
+const DESKTOP_AUDIO_DEVICE = /^pc-[A-Za-z0-9]{1,32}-(mic|out)$/;
+
 function principalFor(request: Request, env: Env): Principal | null {
   const header = request.headers.get("authorization") ?? "";
   const presented = header.startsWith("Bearer ") ? header.slice(7) : "";
@@ -465,6 +467,10 @@ async function authorise(request: Request, env: Env, url: URL): Promise<Response
   if (who === "desktop") {
     if (request.method === "PUT" && /^\/v1\/photos\/[A-Za-z0-9_-]{8,64}$/.test(url.pathname)
         && url.searchParams.get("source") === "desktop") return null;
+    // 会議の録音。自分（-mic）と相手（-out）の2本だけで、R1 の segment は上書きできない。
+    if (request.method === "PUT" && /^\/v1\/segments\/[A-Za-z0-9_-]{8,64}$/.test(url.pathname)
+        && DESKTOP_AUDIO_DEVICE.test(url.searchParams.get("device_id") ?? "")
+        && url.searchParams.get("kind") !== "query") return null;
     return json({ error: "forbidden for this credential", path: url.pathname }, 403);
   }
 
