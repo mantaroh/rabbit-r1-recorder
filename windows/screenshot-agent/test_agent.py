@@ -305,6 +305,38 @@ class AudioOutboxTests(unittest.TestCase):
             sha256=hashlib.sha256(b"RIFFwav").hexdigest()))
 
 
+class AgentAudioSendTests(unittest.TestCase):
+    def setUp(self):
+        from agent import Agent
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.agent = Agent(Path(self.temp.name), {**config.defaults(), "token": "test",
+                                                  "endpoint": "http://localhost:8787"})
+        self.store = self.agent.store
+
+    def add(self):
+        return self.store.add_audio("pc-0123456789abcdef-out", "2026-10-21T10:00:00.000+09:00",
+                                    "2026-10-21T10:01:00.000+09:00", b"RIFF", "ICAg", True)
+
+    def test_sent_audio_leaves_the_outbox(self):
+        record_id = self.add()
+        with patch("agent.upload_segment", return_value={"segment_id": record_id}) as sent:
+            self.assertTrue(self.agent.process_audio_one())
+        self.assertEqual(sent.call_args.args[1]["id"], record_id)
+        self.assertEqual(self.store.stats()["audio_pending"], 0)
+
+    def test_failed_audio_stays_for_retry(self):
+        self.add()
+        with patch("agent.upload_segment", side_effect=RuntimeError("サーバに接続できません。再送待ちです")):
+            self.assertTrue(self.agent.process_audio_one())
+        self.assertEqual(self.store.stats()["audio_pending"], 1)
+        self.assertIsNone(self.store.next_audio())  # backing off
+        self.assertEqual(self.agent.send_status, "サーバに接続できません。再送待ちです")
+
+    def test_nothing_to_send(self):
+        self.assertFalse(self.agent.process_audio_one())
+
+
 class MaskTests(unittest.TestCase):
     # Stacks are (masked, rect) from the front window to the back one.
 
@@ -423,6 +455,44 @@ class MaskedAppsConfigTests(unittest.TestCase):
             del saved["masked_apps"]
             path.write_text(json.dumps(saved), encoding="utf-8")
             self.assertEqual(config.load(Path(directory))["masked_apps"], [])
+
+
+class MeetingConfigTests(unittest.TestCase):
+    def configured(self, **changes):
+        return {**config.defaults(), "token": "test", "endpoint": "http://localhost:8787", **changes}
+
+    def test_meeting_settings_default_off(self):
+        defaults = config.defaults()
+        self.assertEqual({k: defaults[k] for k in ("meeting_enabled", "meeting_window", "meeting_need",
+                                                    "meeting_quiet", "meeting_ask_timeout")},
+                         dict(meeting_enabled=False, meeting_window=45, meeting_need=30,
+                              meeting_quiet=180, meeting_ask_timeout=60))
+        self.assertIsInstance(defaults["meeting_threshold"], int)
+        config.validate(self.configured())
+
+    def test_config_from_before_meeting_still_loads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config.save(self.configured(), Path(directory))
+            path = Path(directory) / "config.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            for key in [k for k in saved if k.startswith("meeting_")]:
+                del saved[key]
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            loaded = config.load(Path(directory))
+            self.assertFalse(loaded["meeting_enabled"])
+            self.assertEqual(loaded["meeting_quiet"], 180)
+
+    def test_meeting_need_cannot_exceed_window(self):
+        with self.assertRaises(ValueError):
+            config.validate(self.configured(meeting_window=40, meeting_need=41))
+
+    def test_meeting_numbers_are_bounded_integers(self):
+        for key, bad in [("meeting_threshold", 0), ("meeting_threshold", 32768), ("meeting_window", 9),
+                         ("meeting_window", 601), ("meeting_need", 0), ("meeting_quiet", 29),
+                         ("meeting_quiet", 3601), ("meeting_ask_timeout", 9), ("meeting_ask_timeout", 601),
+                         ("meeting_quiet", 180.5), ("meeting_quiet", True), ("meeting_enabled", "yes")]:
+            with self.subTest(key=key, value=bad), self.assertRaises(ValueError):
+                config.validate(self.configured(**{key: bad}))
 
 
 class WindowsOcrTests(unittest.TestCase):

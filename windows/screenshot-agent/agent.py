@@ -18,7 +18,8 @@ from tkinter import ttk, messagebox
 import config as settings
 from capture import enable_dpi, monitors, take
 from store import Store
-from transport import upload
+from transport import upload, upload_segment
+from recorder import MeetingRecorder
 
 
 class Agent:
@@ -33,6 +34,9 @@ class Agent:
         self.send_status = "送信待ち"
         self.last_capture = "まだありません"
         self.last_upload = "まだありません"
+        self.recorder = None
+        # The UI replaces this with the popup; without a UI nobody answers.
+        self.ask = lambda kind, timeout: None
         if not config.get("token"):
             self.paused.set()
 
@@ -66,6 +70,23 @@ class Agent:
             self.store.failed(row["id"], row["attempts"], reason)
             self.send_status = reason
             logging.warning("Processing deferred: %s", reason)
+        return True
+
+    def process_audio_one(self):
+        row = self.store.next_audio()
+        if row is None:
+            return False
+        try:
+            self.send_status = "会議音声を送信中"
+            upload_segment(self.snapshot(), row)
+            self.store.acknowledge_audio(row["id"])
+            self.last_upload = time.strftime("%H:%M:%S")
+            self.send_status = "送信済み"
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            self.store.failed_audio(row["id"], row["attempts"], reason)
+            self.send_status = reason
+            logging.warning("Audio deferred: %s", reason)
         return True
 
     def capture_loop(self):
@@ -104,7 +125,10 @@ class Agent:
                 self.stop.wait(0.5)
                 continue
             try:
-                if not self.process_one():
+                sent_image = self.process_one()
+                if self.stop.is_set() or self.paused.is_set():
+                    continue
+                if not self.process_audio_one() and not sent_image:
                     self.stop.wait(1)
             except Exception as exc:
                 self.send_status = "キュー読取失敗: " + type(exc).__name__
@@ -112,7 +136,10 @@ class Agent:
                 self.stop.wait(5)
 
     def start(self):
-        self.threads = [threading.Thread(target=f, daemon=True) for f in (self.capture_loop, self.send_loop)]
+        self.recorder = MeetingRecorder(self.store, self.snapshot, lambda kind, timeout: self.ask(kind, timeout),
+                                        self.paused, self.stop)
+        self.threads = [threading.Thread(target=f, daemon=True)
+                        for f in (self.capture_loop, self.send_loop, self.recorder.run)]
         for thread in self.threads:
             thread.start()
 
@@ -148,8 +175,8 @@ def run_ui(agent, background=False):
     from PIL import Image, ImageDraw
     root = tk.Tk()
     root.title("Lifelog — PCの画面を記録")
-    root.geometry("680x800")
-    root.minsize(620, 760)
+    root.geometry("680x960")
+    root.minsize(620, 900)
     commands = queue.Queue()
     frame = ttk.Frame(root, padding=22)
     frame.pack(fill="both", expand=True)
@@ -196,6 +223,15 @@ def run_ui(agent, background=False):
     masked.grid(row=len(labels), column=1, sticky="ew", pady=5)
     start = tk.BooleanVar(value=startup_enabled())
     ttk.Checkbutton(frame, text="Windowsへのサインイン時に起動", variable=start).pack(anchor="w", pady=12)
+    meeting = tk.BooleanVar(value=agent.config["meeting_enabled"])
+    ttk.Checkbutton(frame, text="会議を検知して、マイクとPCの音を記録する", variable=meeting).pack(anchor="w")
+    meeting_form = ttk.Frame(frame)
+    meeting_form.pack(fill="x", pady=(4, 12))
+    meeting_fields = {}
+    for i, key in enumerate(settings.MEETING_LIMITS):
+        ttk.Label(meeting_form, text=settings.MEETING_LABELS[key]).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=(0, 8), pady=2)
+        meeting_fields[key] = tk.StringVar(value=str(agent.config[key]))
+        ttk.Entry(meeting_form, textvariable=meeting_fields[key], width=8).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 20), pady=2)
 
     def apply():
         config = agent.snapshot()
@@ -203,7 +239,13 @@ def run_ui(agent, background=False):
         # Explorer's "Copy as path" wraps the path in quotes.
         lines = [line.strip().strip('"').strip() for line in masked.get("1.0", "end").splitlines()]
         config["masked_apps"] = list(dict.fromkeys(line for line in lines if line))
+        config["meeting_enabled"] = meeting.get()
         try:
+            for key, value in meeting_fields.items():
+                try:
+                    config[key] = int(value.get().strip())
+                except ValueError:
+                    raise ValueError(settings.MEETING_LABELS[key] + "は整数で入力してください") from None
             config["interval_seconds"] = int(config["interval_seconds"])
             settings.save(config, agent.directory)
             set_startup(start.get())
@@ -230,9 +272,60 @@ def run_ui(agent, background=False):
         icon.stop()
         root.destroy()
 
+    def question(kind, timeout, reply):
+        """Always on top, and closes itself: in a meeting nobody looks at the PC."""
+        window = tk.Toplevel(root)
+        window.title("Lifelog — 会議の録音")
+        window.attributes("-topmost", True)
+        window.resizable(False, False)
+        body = ttk.Frame(window, padding=20)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="会議を録音しますか？" if kind == "start" else "録音を止めますか？",
+                  font=("Yu Gothic UI", 14, "bold")).pack(anchor="w")
+        fallback = "録音を続けます" if kind == "start" else "録音を止めます"
+        left = tk.StringVar()
+        ttk.Label(body, textvariable=left, padding=(0, 8)).pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(anchor="e")
+        answered = []
+
+        def answer(value):
+            if not answered:
+                answered.append(value)
+                reply.put(value)
+                window.destroy()
+
+        ttk.Button(row, text="はい", command=lambda: answer(True)).pack(side="left", padx=4)
+        ttk.Button(row, text="いいえ", command=lambda: answer(False)).pack(side="left", padx=4)
+        window.protocol("WM_DELETE_WINDOW", lambda: answer(None))
+        deadline = time.monotonic() + timeout
+
+        def tick():
+            remaining = int(deadline - time.monotonic() + 0.999)
+            if remaining <= 0:
+                answer(None)
+                return
+            left.set(f"答えなければ {remaining} 秒後に{fallback}")
+            window.after(250, tick)
+
+        tick()
+
+    def ask(kind, timeout):
+        reply = queue.Queue()
+        commands.put(("ask", kind, timeout, reply))
+        try:
+            return reply.get(timeout=timeout + 30)
+        except queue.Empty:
+            return None
+
+    agent.ask = ask
+
     def refresh():
         while not commands.empty():
             command = commands.get_nowait()
+            if isinstance(command, tuple) and command[0] == "ask":
+                question(*command[1:])
+                continue
             if command == "quit":
                 quit_app()
                 return
@@ -245,8 +338,9 @@ def run_ui(agent, background=False):
             stats = agent.store.stats()
             mode = "一時停止中" if agent.paused.is_set() else f"記録中 · {agent.snapshot()['interval_seconds']}秒ごと"
             status.set(f"{mode}\n最後の撮影 {agent.last_capture} · 最後の送信 {agent.last_upload}\n"
-                       f"未送信 {stats['pending']}枚 / {stats['bytes'] / 1024 / 1024:.1f} MiB\n"
-                       f"{agent.capture_status}\n{agent.send_status}")
+                       f"未送信 {stats['pending']}枚 / {stats['bytes'] / 1024 / 1024:.1f} MiB · 会議音声 {stats['audio_pending']}件\n"
+                       f"{agent.capture_status}\n{agent.send_status}\n"
+                       f"{agent.recorder.status if agent.recorder else ''}")
             pause.configure(text="記録を開始" if agent.paused.is_set() else "一時停止")
             icon.title = "Lifelog PC · " + mode
         except sqlite_error_types():
@@ -282,6 +376,29 @@ def single_instance(directory):
     return lock
 
 
+def measure_audio(seconds):
+    """RMS of each second, as the threshold setting reads it. Nothing is saved."""
+    import numpy as np
+    import wasapi
+    from audio_segment import SAMPLE_RATE, second_rms
+    wasapi.com_init()
+    devices = wasapi.Capture(False), wasapi.Capture(True)
+    pending = [np.zeros(0, dtype=np.int16), np.zeros(0, dtype=np.int16)]
+    try:
+        shown = 0
+        while shown < seconds:
+            time.sleep(0.1)
+            pending = [np.concatenate([p, d.read()]) for p, d in zip(pending, devices)]
+            while shown < seconds and min(len(p) for p in pending) >= SAMPLE_RATE:
+                mic, out = (second_rms(p[:SAMPLE_RATE])[0] for p in pending)
+                pending = [p[SAMPLE_RATE:] for p in pending]
+                shown += 1
+                print(json.dumps(dict(second=shown, mic=mic, out=out)), flush=True)
+    finally:
+        for device in devices:
+            device.close()
+
+
 def sqlite_error_types():
     import sqlite3
     return (sqlite3.Error, OSError)
@@ -294,7 +411,12 @@ def main():
     parser.add_argument("--capture-once", action="store_true", help="Save one capture locally; no upload")
     parser.add_argument("--process-once", action="store_true", help="OCR and send one pending capture")
     parser.add_argument("--doctor", action="store_true")
+    parser.add_argument("--measure-audio", type=int, metavar="SECONDS", nargs="?", const=20,
+                        help="Print the mic and output loudness once a second, to choose the threshold")
     args = parser.parse_args()
+    if args.measure_audio:
+        measure_audio(args.measure_audio)
+        return
     enable_dpi()
     args.data_dir.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(args.data_dir / "agent.log", maxBytes=1024 * 1024, backupCount=3, encoding="utf-8")

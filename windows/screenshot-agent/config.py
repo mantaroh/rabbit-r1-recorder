@@ -37,9 +37,20 @@ def protect(value: bytes, decrypt=False) -> bytes:
         free(target.data)
 
 
+MEETING_DEFAULTS = dict(meeting_enabled=False, meeting_threshold=500, meeting_window=45, meeting_need=30,
+                        meeting_quiet=180, meeting_ask_timeout=60)
+# (minimum, maximum) seconds or RMS; meeting_need is also capped by the window.
+MEETING_LIMITS = dict(meeting_threshold=(1, 32767), meeting_window=(10, 600), meeting_need=(1, 600),
+                      meeting_quiet=(30, 3600), meeting_ask_timeout=(10, 600))
+MEETING_LABELS = dict(meeting_threshold="声ありのしきい値", meeting_window="会議開始の判定窓（秒）",
+                      meeting_need="会議開始の声ありの秒数", meeting_quiet="会議終了の無音（秒）",
+                      meeting_ask_timeout="確認の待ち時間（秒）")
+
+
 def defaults():
     return dict(endpoint="https://lifelog.mantaroh.org", interval_seconds=60,
-                device_id="pc-" + uuid.uuid4().hex[:16], access_id="", access_secret="", token="", masked_apps=[])
+                device_id="pc-" + uuid.uuid4().hex[:16], access_id="", access_secret="", token="", masked_apps=[],
+                **MEETING_DEFAULTS)
 
 
 def validate(config):
@@ -56,6 +67,14 @@ def validate(config):
     name = r'[^\\/:*?"<>|]+\.exe'
     if not isinstance(apps, list) or not all(isinstance(a, str) and re.fullmatch(rf'(?:[A-Za-z]:[\\/](?:[^\\/:*?"<>|]+[\\/])*)?{name}', a, re.I) for a in apps):
         raise ValueError("黒く塗るアプリは「KeePassXC.exe」のようなexe名か、「C:\\Program Files\\...\\KeePassXC.exe」のようなフルパスを1行に1つ書いてください")
+    if not isinstance(config["meeting_enabled"], bool):
+        raise ValueError("会議の自動録音はオンかオフで指定してください")
+    for key, (low, high) in MEETING_LIMITS.items():
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ValueError(f"{MEETING_LABELS[key]}は{low}〜{high}の整数です")
+    if config["meeting_need"] > config["meeting_window"]:
+        raise ValueError("会議開始の声ありの秒数は、判定窓の秒数以下にしてください")
     if not config["token"] or any(c in config["token"] for c in "\r\n"):
         raise ValueError("取り込みトークンを指定してください")
     if not local and (not config["access_id"] or not config["access_secret"]):
@@ -81,5 +100,7 @@ def load(directory=None):
     config = json.loads(path.read_text(encoding="utf-8"))
     config.update(json.loads(protect(base64.b64decode(config.pop("credentials")), decrypt=True)))
     config.setdefault("masked_apps", [])  # saved before app masking existed
+    for key, value in MEETING_DEFAULTS.items():  # saved before meeting audio existed
+        config.setdefault(key, value)
     validate(config)
     return config
