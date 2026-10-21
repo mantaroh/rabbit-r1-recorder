@@ -77,6 +77,19 @@ describe("PC meeting audio", () => {
     expect((await put("")).status).toBe(403);
   });
 
+  it("desktop token may not overwrite an R1 segment that failed", async () => {
+    db.prepare(
+      `INSERT INTO segments (segment_id, device_id, kind, r2_key, started_at, started_epoch, received_at, status)
+       VALUES ('20261021_100000', 'r1', 'lifelog', 'audio/r1.wav', '2026-10-21T10:00:00+09:00', 0, '', 'failed')`,
+    ).run();
+    expect((await put("device_id=" + mic, "desktop-secret", "20261021_100000")).status).toBe(403);
+    expect(db.prepare("SELECT r2_key FROM segments").get()).toMatchObject({ r2_key: "audio/r1.wav" });
+  });
+
+  it("desktop token may not make Whisper run synchronously", async () => {
+    expect((await put(`device_id=${mic}&sync=1`)).status).toBe(403);
+  });
+
   it("desktop token may not upload a query segment", async () => {
     expect((await put(`device_id=${out}&kind=query`)).status).toBe(403);
   });

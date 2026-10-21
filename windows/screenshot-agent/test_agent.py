@@ -336,6 +336,22 @@ class AgentAudioSendTests(unittest.TestCase):
     def test_nothing_to_send(self):
         self.assertFalse(self.agent.process_audio_one())
 
+    def test_shutdown_waits_for_the_recorder_to_save(self):
+        saved = threading.Event()
+        class SlowRecorder:
+            status = ""
+            def __init__(self, store, snapshot, ask, paused, stop):
+                self.stop = stop
+            def run(self):
+                self.stop.wait()
+                time.sleep(0.3)       # writing the last minute to SQLite
+                saved.set()
+        with patch("agent.MeetingRecorder", SlowRecorder), patch.object(self.agent, "capture_loop", lambda: None), \
+                patch.object(self.agent, "send_loop", lambda: None):
+            self.agent.start()
+            self.agent.shutdown()
+        self.assertTrue(saved.is_set())
+
 
 class MaskTests(unittest.TestCase):
     # Stacks are (masked, rect) from the front window to the back one.

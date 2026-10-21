@@ -88,8 +88,15 @@ class MeetingRecorder:
         if self.segmenters is not None:
             self._record(mic, out, now, config)
         else:
+            if drifted(self.last_read + len(mic) / SAMPLE_RATE, now):
+                # Slept while waiting: what is in the look-back is from before
+                # the sleep and would be stored as if it had just been said.
+                self.rings = (Ring(PREROLL_SECONDS), Ring(PREROLL_SECONDS))
+                self.pending = [np.zeros(0, dtype=np.int16), np.zeros(0, dtype=np.int16)]
+                self.detector.voiced.clear()
             self.rings[0].push(mic)
             self.rings[1].push(out)
+        self.last_read = now
         self._listen(mic, out, now, config)
 
     def finish(self):
@@ -107,11 +114,16 @@ class MeetingRecorder:
     def _open(self, config):
         if self.now() < self.retry_at:
             return False
+        mic = None
         try:
-            self.devices = (self.open_capture(False), self.open_capture(True))
+            mic = self.open_capture(False)
+            self.devices = (mic, self.open_capture(True))
         except OSError:
-            self._close()
-            self.status = "マイクが見つかりません"
+            # A microphone left open here would never be closed, and another
+            # one would be opened every retry.
+            if mic is not None:
+                mic.close()
+            self.status = "出力デバイスが見つかりません" if mic is not None else "マイクが見つかりません"
             self.retry_at = self.now() + RETRY_SECONDS
             return False
         settings = tuple(config[k] for k in ("meeting_threshold", "meeting_window", "meeting_need", "meeting_quiet"))
@@ -119,6 +131,7 @@ class MeetingRecorder:
             threshold, window, need, quiet = settings
             self.detector, self.settings = Detector(threshold, window, need, quiet), settings
         self.status = "会議: 待機中"
+        self.last_read = self.now()
         return True
 
     def _close(self):

@@ -192,6 +192,34 @@ class RecorderTests(unittest.TestCase):
         self.seconds(1, LOUD, QUIET)
         self.assertGreater(len(self.opened), attempts)
 
+    def test_output_device_failing_closes_the_microphone(self):
+        captures = []
+        def half_broken(loopback):
+            if loopback:
+                raise OSError("no output device")
+            captures.append(FakeCapture(self, loopback))
+            return captures[-1]
+        self.recorder.open_capture = half_broken
+        self.seconds(1, LOUD, QUIET)
+        self.seconds(30, LOUD, QUIET)
+        self.assertEqual(len(captures), 2)
+        self.assertTrue(all(c.closed for c in captures))
+        self.assertEqual(self.recorder.status, "出力デバイスが見つかりません")
+
+    def test_sleep_while_waiting_forgets_the_audio_before_it(self):
+        self.answers = [True]
+        self.seconds(25, LOUD, QUIET)          # talking, but not a meeting yet
+        self.clock.t += 3600                   # the lid was closed
+        self.seconds(29, LOUD, QUIET)
+        self.assertEqual(self.asked, [])       # the 25 seconds before the sleep do not count
+        self.seconds(1, LOUD, QUIET)
+        self.seconds(30, LOUD, LOUD)
+        self.stop.set()
+        self.recorder.finish()
+        mic = [r for r in self.rows(True) if r["device_id"].endswith("-mic")]
+        self.assertEqual(mic[0]["started_at"], "2026-10-21T10:00:25.000+09:00")
+        self.assertEqual(sum(r["bytes"] - 44 for r in mic) // 2, 60 * SAMPLE_RATE)
+
     def test_low_disk_does_not_start(self):
         self.free = 100 * 1024 ** 2
         self.seconds(60, LOUD, QUIET)

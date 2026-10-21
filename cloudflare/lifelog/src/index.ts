@@ -467,10 +467,12 @@ async function authorise(request: Request, env: Env, url: URL): Promise<Response
   if (who === "desktop") {
     if (request.method === "PUT" && /^\/v1\/photos\/[A-Za-z0-9_-]{8,64}$/.test(url.pathname)
         && url.searchParams.get("source") === "desktop") return null;
-    // 会議の録音。自分（-mic）と相手（-out）の2本だけで、R1 の segment は上書きできない。
-    if (request.method === "PUT" && /^\/v1\/segments\/[A-Za-z0-9_-]{8,64}$/.test(url.pathname)
+    // 会議の録音。自分（-mic）と相手（-out）の2本だけ。id を PC の形式に絞るのは、
+    // R1 の id は時刻から作られて推測でき、失敗した行は上書きされるから。
+    // sync=1 は Whisper を待たせる R1 の呼びかけ用で、会議の録音には要らない。
+    if (request.method === "PUT" && /^\/v1\/segments\/pca_[0-9a-f]{32}$/.test(url.pathname)
         && DESKTOP_AUDIO_DEVICE.test(url.searchParams.get("device_id") ?? "")
-        && url.searchParams.get("kind") !== "query") return null;
+        && url.searchParams.get("kind") !== "query" && url.searchParams.get("sync") !== "1") return null;
     return json({ error: "forbidden for this credential", path: url.pathname }, 403);
   }
 

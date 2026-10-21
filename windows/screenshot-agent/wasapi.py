@@ -82,7 +82,14 @@ class Capture:
     """
 
     def __init__(self, loopback=False):
-        self._objects = []
+        self._objects, self._client = [], None
+        try:
+            self._open(loopback)
+        except OSError:
+            self.close()  # release whatever was acquired before the failure
+            raise
+
+    def _open(self, loopback):
         enumerator = ctypes.c_void_p()
         _ole32.CoCreateInstance(_guid(CLSID_MMDeviceEnumerator), None, CLSCTX_ALL,
                                 _guid(IID_IMMDeviceEnumerator), ctypes.byref(enumerator))

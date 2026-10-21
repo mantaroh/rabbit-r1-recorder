@@ -143,6 +143,15 @@ class Agent:
         for thread in self.threads:
             thread.start()
 
+    def shutdown(self, timeout=10):
+        """Stop, and wait for the recorder to write the minute it was in."""
+        self.paused.set()
+        self.stop.set()
+        self.wake.set()
+        deadline = time.monotonic() + timeout
+        for thread in getattr(self, "threads", []):
+            thread.join(max(0, deadline - time.monotonic()))
+
 
 def startup_command():
     executable = Path(sys.executable).with_name("pythonw.exe")
@@ -266,9 +275,8 @@ def run_ui(agent, background=False):
         pystray.MenuItem("終了", lambda: commands.put("quit"))))
 
     def quit_app():
-        agent.paused.set()
-        agent.stop.set()
-        agent.wake.set()
+        root.withdraw()
+        agent.shutdown()
         icon.stop()
         root.destroy()
 
