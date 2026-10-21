@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PC会議音声の録音</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1f2328;--muted:#5d6670;--line:#dcd8cf;--card:#fff;--accent:#2f6f5e;--warn-bg:#fff6e0;--warn-line:#e0b44c;--code:#f1efe9;--mine:#e8f1fb;--theirs:#eef7ee}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#16181b;--fg:#e6e6e3;--muted:#9aa3ab;--line:#33373c;--card:#1e2124;--accent:#7cc4ad;--warn-bg:#2d2615;--warn-line:#a8842f;--code:#26292d;--mine:#1c2836;--theirs:#1d2a1f}}
+:root[data-theme="dark"]{--bg:#16181b;--fg:#e6e6e3;--muted:#9aa3ab;--line:#33373c;--card:#1e2124;--accent:#7cc4ad;--warn-bg:#2d2615;--warn-line:#a8842f;--code:#26292d;--mine:#1c2836;--theirs:#1d2a1f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.75 "Hiragino Sans","Yu Gothic UI","Meiryo",system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:32px 16px 80px}
+h1{font-size:1.6rem;margin:0 0 4px}
+.meta{color:var(--muted);font-size:.9rem;margin-bottom:28px}
+h2{font-size:1.15rem;margin:40px 0 12px;padding-bottom:6px;border-bottom:2px solid var(--line)}
+p{margin:0 0 12px}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.88em;word-break:break-all}
+.tbl{overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;background:var(--card);font-size:.94rem}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--code);white-space:nowrap}
+td:first-child{white-space:nowrap;font-weight:700;width:1%}
+.judge{display:inline-block;font-size:.75rem;font-weight:700;color:var(--accent);border:1px solid var(--accent);border-radius:4px;padding:0 5px;margin-left:4px;white-space:nowrap}
+.warn{background:var(--warn-bg);border-left:4px solid var(--warn-line);padding:10px 14px;margin:0 0 16px;border-radius:0 6px 6px 0}
+.flow{display:grid;gap:10px;margin:0 0 16px}
+.step{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.step b{color:var(--accent)}
+.arrow{text-align:center;color:var(--muted);line-height:1}
+.tracks{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mine{background:var(--mine)}.theirs{background:var(--theirs)}
+@media (max-width:560px){.tracks{grid-template-columns:1fr}td:first-child{white-space:normal}}
+</style>
+</head>
+<body>
+<main>
+<h1>PC の会議音声を lifelog に残す</h1>
+<div class="meta">2026-10-21 / 対象: <code>windows/screenshot-agent</code>（Lifelog PC）、<code>cloudflare/lifelog</code>（Worker）<br>原本: <code>2026-10-21-desktop-meeting-audio-design.md</code></div>
+
+<h2>目的</h2>
+<p>オンライン会議の音声を lifelog に残して、あとで議事録を作れるようにする。</p>
+<p>常時録音はしない。<br>容量の無駄だし、YouTube など会議と関係ない音まで入って、記録として意味がなくなる。</p>
+<p>代わりに、マイクに声が続けて入ったら「会議が始まったかも」とみなして録音を始める。<br>音が続けて流れなくなったら「終わったかも」とみなして止める。<br>どちらもポップアップで確認する。</p>
+
+<h2>全体の流れ</h2>
+<div class="flow">
+  <div class="step"><b>常時（録音しない）</b><br>マイクと出力ループバックの直近 180 秒をメモリに保持。判定はマイクの音量だけ。</div>
+  <div class="arrow">▼ 直近 45 秒のうち 30 秒以上、マイクに声あり</div>
+  <div class="step"><b>仮録音開始</b><br>メモリの 180 秒を頭に付けて、2 本の録音を始める。</div>
+  <div class="tracks">
+    <div class="step mine"><b>マイク（自分）</b><br>60 秒ごとの WAV<br><code>pc-…-mic</code></div>
+    <div class="step theirs"><b>出力ループバック（相手）</b><br>60 秒ごとの WAV<br><code>pc-…-out</code></div>
+  </div>
+  <div class="step"><b>ポップアップ「録音しますか？」</b><br>はい / 無回答（60 秒）→ 続行。いいえ → 仮録音を破棄。</div>
+  <div class="arrow">▼ 確定した segment は outbox（SQLite）→ <code>PUT /v1/segments/:id</code> → Whisper</div>
+  <div class="arrow">▼ マイクと出力の両方が 3 分続けて無音</div>
+  <div class="step"><b>ポップアップ「止めますか？」</b><br>はい / 無回答（60 秒）→ 停止。いいえ → 続行（また 3 分無音で聞き直す）。</div>
+</div>
+
+<h2>ゴール・やらないこと</h2>
+<div class="tbl"><table>
+<tr><th>区分</th><th>内容</th></tr>
+<tr><td>ゴール</td><td>会議中の自分の声（マイク）と相手の声（デスクトップ音声）を、区別できる形で lifelog に送り、Whisper で文字起こしされる</td></tr>
+<tr><td>ゴール</td><td>録音の開始・終了は自動で検知し、ポップアップで確認する</td></tr>
+<tr><td>やらないこと</td><td>議事録の自動生成。今回は材料（区別された文字起こし）を残すところまで</td></tr>
+<tr><td>やらないこと</td><td>会議アプリだけの音を録ること。PC の出力音を丸ごと録る</td></tr>
+<tr><td>やらないこと</td><td>話者分離（相手側に複数人いても区別しない）</td></tr>
+<tr><td>失敗とみなすもの</td><td>会議の冒頭や途中が抜ける。自分と相手の発言が1本に混ざって区別できない</td></tr>
+<tr><td>失敗とみなすもの</td><td>会議でもないのに録音が勝手に続き、lifelog に無関係な音声が溜まる</td></tr>
+</table></div>
+
+<h2>前提・制約</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>機材</td><td>会議はヘッドセットで受ける。イヤホンとマイクは別デバイス。スピーカーからの回り込みは考えない</td></tr>
+<tr><td>PC</td><td>Windows 11 ARM64 / Python 3.11（既存の Lifelog PC と同じ venv）</td></tr>
+<tr><td>ライブラリ</td><td><code>soundcard</code> 0.4.6（純 Python + cffi。WASAPI ループバック対応）と <code>numpy</code>。ARM64 の wheel があることを確認済み（numpy 2.4.6 / cffi 2.1.1）。<code>PyAudioWPatch</code> は ARM64 の wheel がないので使わない</td></tr>
+<tr><td>送信先</td><td>既存の <code>PUT /v1/segments/:id</code>。R1 の録音と同じ口</td></tr>
+<tr><td>既存の運用</td><td>スクショの撮影・送信は今まで通り。音声機能は独立に止められる</td></tr>
+</table></div>
+
+<h2>決めたこと（利用者の判断）</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>送信先</td><td>lifelog に送る</td></tr>
+<tr><td>録音対象</td><td>自分の声と相手の声の両方。議事録が目的なので</td></tr>
+<tr><td>開始の確認</td><td>ポップアップで確認。答えなければ録音を続ける</td></tr>
+<tr><td>終了の確認</td><td>ポップアップで確認。答えなければ録音を止める</td></tr>
+</table></div>
+
+<h2>録り方</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>2本録る</td><td>既定の入力デバイス（ヘッドセットのマイク）と、既定の出力デバイス（イヤホン）のループバックを、同じ時刻で別々に録る</td></tr>
+<tr><td>区切り</td><td>R1 と同じく 60 秒ごと。サーバ側の「1 segment = 1 分」という前提（<code>/v1/stats</code>）を崩さない</td></tr>
+<tr><td>区別</td><td><code>device_id</code> を <code>&lt;既存のPCのdevice_id&gt;-mic</code> と <code>&lt;既存のPCのdevice_id&gt;-out</code> にする。議事録を作るとき、これで自分／相手を分ける</td></tr>
+<tr><td>形式</td><td>WAV / 16 kHz / モノラル / 16bit。Whisper にはこれで足りる。1分約 1.9 MB、1時間の会議で2本合わせて約 230 MB</td></tr>
+<tr><td>1本に混ぜない理由</td><td>混ぜると発言者の区別がつかない。ステレオ（左=自分、右=相手）も考えたが、Whisper は混ぜて聞くので結局区別が消える</td></tr>
+<tr><td>音量の包絡</td><td>R1 と同じ形式の <code>rms=</code>（1秒ごとに1バイト、base64url）を付けて送る。聞いているだけで自分が黙っている分のマイク側は、サーバ側の既存判定で <code>silent</code> になり Whisper 代がかからない</td></tr>
+<tr><td>包絡の尺度<span class="judge">設計者判断</span></td><td>サーバは全デバイス共通で <code>VOICED_RMS = 32</code> 以上を声ありとみなす。PC 側は実測したしきい値が 32 に当たるよう値を換算してから送る。ヘッドセットや出力音量の違いで、会議の発言が <code>silent</code> にされるのを防ぐため。Worker のしきい値には触らない</td></tr>
+<tr><td>区切り時刻<span class="judge">設計者判断</span></td><td>マイクと出力の segment は同じ時刻で区切る（<code>started_at</code> が揃う）。先頭に付けるメモリの分も 60 秒ずつの独立した segment にする。1 segment = 1 分を崩さない</td></tr>
+</table></div>
+<div class="warn">⚠️ <b>混入:</b> 出力ループバックは PC の音を全部拾うので、会議中に YouTube を流していればそれも入る。今回は受け入れる。</div>
+
+<h2>開始の検知</h2>
+<div class="tbl"><table>
+<tr><th>段階</th><th>動き</th></tr>
+<tr><td>常時</td><td>マイクと出力ループバックを開き、ファイルには書かずに直近 <b>180 秒</b>をメモリのリングバッファに持つ（2本で約 11 MB）。開始の判定に使うのはマイクだけ</td></tr>
+<tr><td>判定</td><td>1秒ごとに「声あり／なし」を決め、直近 45 秒のうち 30 秒以上が声ありなら開始と判定</td></tr>
+<tr><td>仮録音</td><td>判定した時点で録音を始め、2本ともリングバッファの 180 秒を頭に付ける。検知までにかかった冒頭を落とさないため</td></tr>
+<tr><td>180 秒の理由<span class="judge">設計者判断</span></td><td>会議の冒頭は相手が話していて、自分が 30 秒ぶん話すまで時間がかかることがある。60 秒では冒頭が足りない恐れがある。判定に出力音を入れないのは、YouTube などで誤検知しないため（利用者の判断）</td></tr>
+<tr><td>確認</td><td>「会議を録音しますか？」のポップアップ。「はい」か無回答（60 秒）で続行。「いいえ」なら仮録音を破棄し、送信もしない</td></tr>
+<tr><td>再判定の抑止</td><td>「いいえ」のあと 10 分は開始判定をしない。電話や独り言で何度も出ないように</td></tr>
+</table></div>
+
+<h2>終了の検知</h2>
+<div class="tbl"><table>
+<tr><th>段階</th><th>動き</th></tr>
+<tr><td>判定</td><td>マイクと出力ループバックの<b>両方</b>が 3 分続けて無音なら終了と判定。片方だけだと、聞いているだけの時間や、自分が話している時間に止まってしまう</td></tr>
+<tr><td>確認</td><td>「録音を止めますか？」のポップアップ。「はい」か無回答（60 秒）で停止</td></tr>
+<tr><td>続行</td><td>「いいえ」なら続行し、また 3 分続けて無音になったら聞き直す</td></tr>
+<tr><td>確認中の録音</td><td>ポップアップを出している間も録音は続ける。停止したら、その時点までを最後の segment として送る</td></tr>
+</table></div>
+
+<h2>数値と設定</h2>
+<p>設定画面から変えられるようにする。初期値は以下。</p>
+<div class="tbl"><table>
+<tr><th>設定</th><th>初期値</th></tr>
+<tr><td>会議の自動録音</td><td>オフ（オンにしたときだけマイクを開く）</td></tr>
+<tr><td>開始: 判定窓</td><td>45 秒</td></tr>
+<tr><td>開始: 声ありの秒数</td><td>30 秒</td></tr>
+<tr><td>終了: 無音の長さ</td><td>3 分</td></tr>
+<tr><td>ポップアップの待ち時間</td><td>60 秒</td></tr>
+<tr><td>声ありのしきい値</td><td>実機で測って決める（下記）</td></tr>
+</table></div>
+<div class="warn">⚠️ <b>しきい値:</b> 「声あり」の RMS しきい値は、このヘッドセットの静かな部屋・話している時の値を実測して決める。R1 の <code>VOICED_RMS = 32</code> は R1 のマイクの値なので流用しない。</div>
+
+<h2>送信と保存</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>outbox</td><td>既存の <code>outbox.sqlite3</code> に音声用のテーブルを足す。60 秒ぶん書き終わった segment を登録し、サーバの受領を確認してから消す。スクショと同じ考え方</td></tr>
+<tr><td>仮録音中</td><td>「はい」か無回答で確定するまでは送信しない。「いいえ」なら outbox から消す</td></tr>
+<tr><td>送信</td><td><code>PUT /v1/segments/&lt;id&gt;?started_at=...&amp;ended_at=...&amp;device_id=...&amp;codec=wav&amp;sample_rate=16000&amp;channels=1&amp;rms=...&amp;sha256=...</code>。本文は WAV そのもの</td></tr>
+<tr><td>時刻</td><td><code>started_at</code> は <code>+09:00</code> 付きの ISO 8601</td></tr>
+<tr><td>空き容量</td><td>512 MiB 未満なら録音を始めない（スクショと同じ基準）</td></tr>
+<tr><td>一時停止<span class="judge">設計者判断</span></td><td>既存の「一時停止」で音声の監視・録音・送信も止める。録音中なら、確定済みの分は outbox に残して再開後に送る。仮録音中（未確定）の分は捨てる</td></tr>
+</table></div>
+
+<h2>Worker の変更</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>権限</td><td>PC 用トークン（<code>DESKTOP_TOKEN</code>）で <code>PUT /v1/segments/:id</code> を許可する。今は写真の送信だけ</td></tr>
+<tr><td>絞り込み</td><td><code>device_id</code> が <code>pc-</code> で始まり <code>-mic</code> か <code>-out</code> で終わるものだけ許可する。PC のトークンで R1 の segment を上書きできないように</td></tr>
+<tr><td>対応確認</td><td><code>/health</code> に <code>desktop_audio: 1</code> を足す。PC 側は送る前にこれを見て、古い Worker には送らない（スクショの <code>desktop_upload</code> と同じ）</td></tr>
+<tr><td>DB</td><td>変更なし。マイグレーション不要</td></tr>
+<tr><td>集計から外す<span class="judge">設計者判断</span></td><td><code>/v1/stats</code> の録音分数と、nudge の <code>spokenMinutes</code>・<code>todaysMaterial</code>（<code>nudge.ts</code>）からは <code>device_id LIKE 'pc-%'</code> を外す。今ある機能の数字や挙動を変えないため。<code>kind</code> は増やさない</td></tr>
+<tr><td>時間帯の削除</td><td>既存の「時間帯の削除」で PC の音声も一緒に消える前提。デバイスで絞っていないかを実装時に確認する</td></tr>
+</table></div>
+
+<h2>表示・検索<span class="judge">設計者判断</span></h2>
+<p>今は日ビュー（<code>day-page.ts</code> の <code>SegmentHead</code>）、検索、MCP のどれも <code>device_id</code> を返していない。<br>議事録を作るときに自分／相手を分けたいので、以下を足す。</p>
+<div class="tbl"><table>
+<tr><th>対象</th><th>内容</th></tr>
+<tr><td>日ビュー</td><td>音声の各 segment に「PC · 自分」「PC · 相手」のラベルを付ける。R1 はラベルなし（今のまま）。並びは今まで通り時刻順で、同じ時刻の2本は自分→相手の順</td></tr>
+<tr><td>検索・MCP</td><td>結果に <code>device_id</code> と、上のラベルを含める</td></tr>
+<tr><td>reader Worker</td><td>対象外</td></tr>
+</table></div>
+<div class="warn">⚠️ <b>R1 との重複:</b> R1 も同時に録っていれば、自分の声は R1 と <code>-mic</code> の両方で文字起こしされる。今回は受け入れて何もしない。</div>
+
+<h2>テスト・動作確認</h2>
+<div class="tbl"><table>
+<tr><th>種類</th><th>内容</th></tr>
+<tr><td>単体テスト</td><td>開始・終了の判定（声あり秒数、両方無音、「いいえ」後の抑止）を、音声デバイスなしで RMS の列から判定する純粋な関数として書き、<code>test_agent.py</code> に足す</td></tr>
+<tr><td>単体テスト</td><td>WAV の書き出し、60 秒区切り、頭に付ける 180 秒、包絡の形式と尺度の換算</td></tr>
+<tr><td>Worker テスト</td><td>PC トークンで segment が通ること、<code>device_id</code> が条件外なら 403、stats と nudge に PC の segment が入らないこと</td></tr>
+<tr><td>実機確認</td><td>実際のオンライン会議（または会議アプリのテスト通話）で、開始・終了のポップアップ、2本の segment、文字起こしが lifelog に出ることを確認し、画面のスクショを記録する</td></tr>
+</table></div>
+
+<h2>実装者に任せること</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>ポップアップの作り</td><td>既存の Tkinter で作るか、Windows のトースト通知にするか。どちらでも「60 秒で自動的に閉じて既定の動きをする」こと</td></tr>
+<tr><td>スレッド構成</td><td>既存の <code>capture_loop</code> / <code>send_loop</code> と並べる形を想定</td></tr>
+<tr><td>既定デバイスの切り替え</td><td>録音中に既定デバイスが変わった場合の扱い</td></tr>
+<tr><td>RMS しきい値の測り方</td><td><code>--doctor</code> に測定モードを足すなど</td></tr>
+</table></div>
+
+<h2>ターン数</h2>
+<div class="tbl"><table>
+<tr><th>項目</th><th>予定</th><th>実際</th></tr>
+<tr><td>設計</td><td>8</td><td>8</td></tr>
+<tr><td>実装</td><td>—</td><td>—</td></tr>
+</table></div>
+</main>
+</body>
+</html>
