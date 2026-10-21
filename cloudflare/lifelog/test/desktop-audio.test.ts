@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
-import worker from "../src/index";
+import worker, { contextData, searchData } from "../src/index";
 import { spokenMinutes, todaysMaterial } from "../src/nudge";
 import { findInRange } from "../src/delete-media";
 
@@ -37,8 +37,10 @@ function insertTranscribed(id: string, device: string, at: string, transcript: s
   db.prepare(
     `INSERT INTO segments (segment_id, device_id, kind, r2_key, started_at, started_epoch, received_at,
        status, transcript, speech_ratio, voiced_ratio, stock_phrase)
-     VALUES (?, ?, 'lifelog', ?, ?, ?, ?, 'transcribed', ?, 0.9, 0.9, 0)`,
-  ).run(id, device, "audio/" + id + ".wav", at, Math.floor(Date.parse(at) / 1000), at, transcript);
+     VALUES (?, ?, 'lifelog', ?, ?, ?, ?, 'transcribed', NULL, 0.9, 0.9, 0)`,
+  ).run(id, device, "audio/" + id + ".wav", at, Math.floor(Date.parse(at) / 1000), at);
+  // The FTS index is kept by a trigger on UPDATE OF transcript, as the transcriber writes it.
+  db.prepare("UPDATE segments SET transcript = ? WHERE segment_id = ?").run(transcript, id);
 }
 
 function get(path: string, token = "desktop-secret") {
@@ -112,6 +114,25 @@ describe("PC meeting audio", () => {
     const epoch = Math.floor(Date.parse(now) / 1000);
     const found = await findInRange(env, epoch - 1, epoch + 1, ["audio"]);
     expect(found.segments.map((s) => s.segment_id)).toEqual(["seg_pc_mic01"]);
+  });
+
+  it("day view, search and context say who was speaking", async () => {
+    const at = "2026-10-21T10:00:00+09:00";
+    insertTranscribed("seg_r1_0001", "r1", at, "検索語 R1");
+    insertTranscribed("seg_pc_mic01", mic, at, "検索語 自分");
+    insertTranscribed("seg_pc_out01", out, at, "検索語 相手");
+    const labels = (rows: any[]) => Object.fromEntries(rows.map((r) => [r.id ?? r.segment_id, [r.device_id, r.label]]));
+    const expected = {
+      seg_r1_0001: ["r1", null],
+      seg_pc_mic01: [mic, "PC · 自分"],
+      seg_pc_out01: [out, "PC · 相手"],
+    };
+    for (const path of ["/v1/day?date=2026-10-21", "/v1/day?date=2026-10-21&page=1"]) {
+      const day: any = await (await get(path, "admin")).json();
+      expect(labels(day.entries)).toEqual(expected);
+    }
+    expect(labels((await searchData(env, "検索語", 10)).results)).toEqual(expected);
+    expect(labels((await contextData(env, "2026-10-21T10:01:00+09:00", 120)).segments)).toEqual(expected);
   });
 
   it("health advertises desktop audio", async () => {

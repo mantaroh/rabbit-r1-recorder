@@ -24,6 +24,22 @@ export interface SegmentHead {
   transcript: string | null;
   /** 0 or 1: whether the transcript is one of Whisper's stock phrases. */
   stock_phrase: number | null;
+  device_id?: string | null;
+}
+
+/**
+ * 議事録で発言者を分けるためのラベル。PC の会議録音は自分（マイク）と
+ * 相手（出力音）の2本が同じ時刻で並ぶ。R1 にはラベルを付けない。
+ */
+export function deviceLabel(deviceId: string | null | undefined): string | null {
+  const match = /^pc-[A-Za-z0-9]+-(mic|out)$/.exec(deviceId ?? "");
+  if (!match) return null;
+  return match[1] === "mic" ? "PC · 自分" : "PC · 相手";
+}
+
+/** 同じ時刻の2本は自分→相手。並びの向きに関係なくこの順に置く。 */
+function speakerRank(entry: EntryHead): number {
+  return entry.kind === "audio" && entry.segment.device_id?.endsWith("-out") ? 1 : 0;
 }
 
 export type EntryHead =
@@ -67,7 +83,7 @@ export function dayEntries(segments: SegmentHead[], photos: PhotoRow[], quiet: b
   // and the PC's milliseconds are what order two captures in one second.
   // Array.prototype.sort is stable, so equal instants keep their input order.
   const order = audioOnly ? 1 : -1;
-  entries.sort((a, b) => order * (Date.parse(a.at) - Date.parse(b.at)));
+  entries.sort((a, b) => order * (Date.parse(a.at) - Date.parse(b.at)) || speakerRank(a) - speakerRank(b));
   return entries;
 }
 

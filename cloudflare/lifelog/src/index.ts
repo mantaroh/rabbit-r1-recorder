@@ -31,7 +31,7 @@ import { captionPromptFor, CAPTION_PROMPT_R1 } from "./caption-prompt";
 import { CAPTION_MODEL, captionInput, captionTextOf } from "./caption-model";
 import { recaptionBatches, recaptionCutoff } from "./recaption";
 import { groupPhotos, type PhotoGroup, type PhotoRow } from "./day-group";
-import { dayEntries, pageOf, perPageOf, segmentText, type SegmentHead } from "./day-page";
+import { dayEntries, deviceLabel, pageOf, perPageOf, segmentText, type SegmentHead } from "./day-page";
 import { retimeTargets } from "./retime";
 import { mergeResults, type SearchHit } from "./search-merge";
 import { readDesktopPhoto, photoText } from "./desktop-photo";
@@ -783,10 +783,10 @@ async function dayView(env: Env, url: URL): Promise<Response> {
   if (url.searchParams.has("page")) return dayPage(env, url, date, from, to);
 
   const segments = await env.DB.prepare(
-    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio
+    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio, device_id
        FROM segments
       WHERE started_epoch >= ?1 AND started_epoch < ?2 AND kind = 'lifelog'
-      ORDER BY started_epoch ASC
+      ORDER BY started_epoch ASC, device_id ASC  -- 同じ時刻の会議録音は自分(-mic)→相手(-out)
       LIMIT 2000`,
   )
     .bind(from, to)
@@ -863,7 +863,7 @@ async function dayPage(env: Env, url: URL, date: string, from: number, to: numbe
   const audioOnly = url.searchParams.get("only") === "audio";
 
   const segments = await env.DB.prepare(
-    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio
+    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio, device_id
        FROM segments
       WHERE started_epoch >= ?1 AND started_epoch < ?2 AND kind = 'lifelog'
       ORDER BY started_epoch ASC
@@ -946,6 +946,8 @@ function audioEntry(row: SegmentHead) {
     status: row.status,
     voiced: row.voiced_ratio,
     text: segmentText(row),
+    device_id: row.device_id ?? null,
+    label: deviceLabel(row.device_id),
   };
 }
 
@@ -2120,7 +2122,7 @@ export async function contextData(env: Env, at: string, beforeSec: number, minRa
   const floor = minRatio ?? MIN_SPEECH_RATIO;
 
   const rows = await env.DB.prepare(
-    `SELECT segment_id, started_at, ended_at, transcript, speech_ratio
+    `SELECT segment_id, started_at, ended_at, transcript, speech_ratio, device_id
        FROM segments
       WHERE status = 'transcribed'
         AND transcript IS NOT NULL AND transcript <> ''
@@ -2147,7 +2149,7 @@ export async function contextData(env: Env, at: string, beforeSec: number, minRa
     .bind(fromEpoch, atEpoch)
     .all<any>();
 
-  const segments = rows.results ?? [];
+  const segments = (rows.results ?? []).map((r: any) => ({ ...r, label: deviceLabel(r.device_id) }));
   const photos = photoRows.results ?? [];
   return {
     at,
@@ -2187,7 +2189,7 @@ export async function searchData(env: Env, q: string, rawLimit: number) {
 
   const audioRows = useFts
     ? await env.DB.prepare(
-        `SELECT f.segment_id, f.started_at, s.transcript
+        `SELECT f.segment_id, f.started_at, s.transcript, s.device_id
            FROM segments_fts f
            JOIN segments s ON s.segment_id = f.segment_id
           WHERE segments_fts MATCH ?1
@@ -2199,7 +2201,7 @@ export async function searchData(env: Env, q: string, rawLimit: number) {
         .bind(quoted, limit, MIN_SPEECH_RATIO)
         .all<any>()
     : await env.DB.prepare(
-        `SELECT segment_id, started_at, transcript
+        `SELECT segment_id, started_at, transcript, device_id
            FROM segments
           WHERE transcript LIKE ?1 ESCAPE '\\'
             AND stock_phrase = 0
@@ -2248,6 +2250,8 @@ export async function searchData(env: Env, q: string, rawLimit: number) {
     at: r.started_at,
     text: String(r.transcript ?? ""),
     source: null,
+    device_id: r.device_id ?? null,
+    label: deviceLabel(r.device_id),
   }));
 
   const photos: SearchHit[] = (photoRows.results ?? []).map((r: any) => ({

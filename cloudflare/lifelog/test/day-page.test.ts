@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dayEntries, pageOf, perPageOf, segmentText, type SegmentHead } from "../src/day-page";
+import { dayEntries, deviceLabel, pageOf, perPageOf, segmentText, type SegmentHead } from "../src/day-page";
 import type { PhotoRow } from "../src/day-group";
 
 const segment = (id: string, at: string, transcript: string | null = "話した", stock = 0): SegmentHead => ({
@@ -116,5 +116,26 @@ describe("perPageOf", () => {
     expect(perPageOf(null)).toBe(50);
     expect(perPageOf(30)).toBe(50);
     expect(perPageOf(100000)).toBe(50);
+  });
+});
+
+describe("deviceLabel", () => {
+  it("は PC の会議録音だけに自分／相手のラベルを付ける", () => {
+    expect(deviceLabel("pc-0123456789abcdef-mic")).toBe("PC · 自分");
+    expect(deviceLabel("pc-0123456789abcdef-out")).toBe("PC · 相手");
+    expect(deviceLabel("r1-device")).toBeNull();
+    expect(deviceLabel("pc-0123456789abcdef")).toBeNull();
+    expect(deviceLabel(null)).toBeNull();
+    expect(deviceLabel(undefined)).toBeNull();
+  });
+
+  it("同じ時刻の2本は、新しい順でも古い順でも自分→相手の順", () => {
+    const at = "2026-10-21T10:00:00+09:00";
+    const out = { ...segment("out", at), device_id: "pc-0123456789abcdef-out" };
+    const mic = { ...segment("mic", at), device_id: "pc-0123456789abcdef-mic" };
+    for (const audioOnly of [false, true]) {
+      const ids = dayEntries([out, mic], [], false, audioOnly).map((e) => (e.kind === "audio" ? e.segment.segment_id : ""));
+      expect(ids).toEqual(["mic", "out"]);
+    }
   });
 });
