@@ -82,6 +82,14 @@ class ChatActivity : Activity() {
     private val transcript = SpannableStringBuilder()
     private val streamBuffer = StringBuilder()
     private var streamStart = -1
+
+    /**
+     * End of the streamed body, tracked rather than derived. It used to be
+     * "transcript length minus the two trailing newlines", which holds only
+     * while nothing is appended mid-stream — a reconnect notice printed during
+     * a reply shifted it, and the next flush overwrote the wrong range.
+     */
+    private var streamEnd = -1
     private var repaintScheduled = false
 
     private var sessionId: String? = null
@@ -100,10 +108,20 @@ class ChatActivity : Activity() {
     /** Prompt supplied by the caller, submitted once a session is attached. */
     private var pendingPrompt: String? = null
 
+    /**
+     * Whether the transcript already holds this session's history. Every
+     * reconnect re-attaches, and attach returns the whole history again —
+     * replaying it each time printed the conversation once per dropped socket.
+     */
+    private var historyShown = false
+
+    /** Last connection problem shown, so a flapping network prints it once. */
+    private var lastShownFailure: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
-        client = HermesClient(settings)
+        client = HermesClient(settings, this)
         recorder = VoiceRecorder(this)
         sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         liveSession = intent.getBooleanExtra(EXTRA_LIVE, false)
@@ -121,8 +139,19 @@ class ChatActivity : Activity() {
                     HermesClient.State.FAILED -> "failed"
                     HermesClient.State.IDLE -> "offline"
                 }
-                if (state == HermesClient.State.FAILED && detail != null) {
-                    appendLine("connection failed — $detail", COLOUR_ERROR)
+                when {
+                    // Each cause gets its own line: "cannot connect" hides which
+                    // hop refused (Access 403, Hermes 401, tunnel 530, offline).
+                    (state == HermesClient.State.FAILED || state == HermesClient.State.RECONNECTING) &&
+                        detail != null && detail != lastShownFailure -> {
+                        lastShownFailure = detail
+                        val prefix = if (state == HermesClient.State.FAILED) "connection failed" else "connection lost"
+                        appendLine("$prefix — $detail", COLOUR_ERROR)
+                    }
+                    state == HermesClient.State.CONNECTED && lastShownFailure != null -> {
+                        lastShownFailure = null
+                        appendLine("reconnected", COLOUR_DIM)
+                    }
                 }
                 renderStatus()
             }
@@ -354,6 +383,10 @@ class ChatActivity : Activity() {
         if (method != "session.activate") {
             params.put("cols", Settings.COLS).put("profile", settings.profile)
         }
+        // The transcript already has the history; ask only for the state —
+        // unless a reply was under way, which may have finished while the
+        // socket was down: then inflight is gone and only the history has it.
+        if (historyShown && !midTurn()) params.put("omit_messages", true)
 
         client.call(method, params) { result, error ->
             if (error != null || result == null) {
@@ -361,11 +394,19 @@ class ChatActivity : Activity() {
                     attach(fallback, id, null)
                     return@call
                 }
+                android.util.Log.w("R1Hermes", "$method failed — ${error ?: "no result"}")
                 appendLine("$method failed — ${error ?: "no result"}", COLOUR_ERROR)
                 statusWord = "failed"
                 renderStatus()
                 return@call
             }
+            android.util.Log.i(
+                "R1Hermes",
+                "$method ok — session ${result.optString("session_id").take(8)}… " +
+                    "running=${result.optBoolean("running")} " +
+                    "inflight=${result.optJSONObject("inflight")?.let { "streaming=${it.optBoolean("streaming")} chars=${it.optString("assistant").length}" } ?: "none"} " +
+                    "messages=${result.optJSONArray("messages")?.length() ?: 0}",
+            )
             applyAttachResult(result)
         }
     }
@@ -397,11 +438,16 @@ class ChatActivity : Activity() {
         liveSession = true
 
         result.optJSONObject("info")?.let { applyInfo(it) }
-        result.optJSONArray("messages")?.let { replay(it) }
-        result.optJSONObject("inflight")?.let { turn ->
-            val partial = turn.optString("assistant")
-            if (partial.isNotEmpty()) appendRole("hermes", partial, COLOUR_ASSISTANT)
+        val messages = result.optJSONArray("messages")
+        val inflight = result.optJSONObject("inflight")
+        when {
+            !historyShown -> messages?.let { replay(it) }
+            // Reconnected mid-reply and the turn is over: its text is the last
+            // assistant message, and the open stream should end on it.
+            inflight == null && midTurn() -> endStream(lastAssistant(messages))
         }
+        historyShown = true
+        inflight?.let { resumeInflight(it) }
 
         running = result.optBoolean("running", false)
         statusWord = result.optString("status").ifEmpty { "idle" }
@@ -413,6 +459,44 @@ class ChatActivity : Activity() {
             pendingPrompt = null
             submit(text)
         }
+    }
+
+    /**
+     * A turn that was streaming when the socket dropped.
+     *
+     * The gateway keeps the reply so far as `inflight.assistant` (see
+     * `_inflight_snapshot` in tui_gateway). It replaces whatever partial text
+     * this screen had, and the stream stays open so the `message.delta`
+     * events that follow continue it rather than start a second reply.
+     */
+    private fun resumeInflight(turn: JSONObject) {
+        val partial = turn.optString("assistant")
+        val error = turn.optString("error")
+        if (error.isNotEmpty()) {
+            endStream(partial.ifEmpty { null })
+            appendLine("turn failed — $error", COLOUR_ERROR)
+            return
+        }
+        if (!turn.optBoolean("streaming") && partial.isEmpty()) return
+        if (streamStart < 0) beginStream()
+        streamBuffer.setLength(0)
+        streamBuffer.append(partial)
+        flushStream()
+        if (!turn.optBoolean("streaming")) endStream(null)
+    }
+
+    private fun midTurn() = running || streamStart >= 0
+
+    private fun lastAssistant(messages: JSONArray?): String? {
+        if (messages == null) return null
+        for (i in messages.length() - 1 downTo 0) {
+            val m = messages.optJSONObject(i) ?: continue
+            if (m.optString("role") == "user") return null // that turn produced no reply yet
+            if (m.optString("role") == "assistant" && m.optString("text").isNotBlank()) {
+                return m.optString("text")
+            }
+        }
+        return null
     }
 
     private fun replay(messages: JSONArray) {
@@ -449,7 +533,8 @@ class ChatActivity : Activity() {
                 renderStatus()
             }
 
-            "message.start" -> beginStream()
+            // After a resume the stream is already open on the inflight text.
+            "message.start" -> if (streamStart < 0) beginStream()
             "message.delta" -> appendStream(payload.optString("text"))
             "message.complete" -> {
                 val full = payload.optString("text")
@@ -542,6 +627,7 @@ class ChatActivity : Activity() {
         appendRole("hermes", "", COLOUR_ASSISTANT)
         // The body sits just before the two trailing newlines appendRole added.
         streamStart = transcript.length - 2
+        streamEnd = streamStart
     }
 
     private fun appendStream(text: String) {
@@ -562,8 +648,8 @@ class ChatActivity : Activity() {
 
     private fun flushStream() {
         if (streamStart < 0) return
-        val end = transcript.length - 2
-        if (end >= streamStart) transcript.replace(streamStart, end, streamBuffer)
+        transcript.replace(streamStart, streamEnd, streamBuffer)
+        streamEnd = streamStart + streamBuffer.length
         transcript.setSpan(
             ForegroundColorSpan(COLOUR_ASSISTANT), streamStart,
             streamStart + streamBuffer.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -577,11 +663,20 @@ class ChatActivity : Activity() {
             return
         }
         if (finalText != null) {
+            // Whether the streamed text — including a reply carried across a
+            // reconnect via inflight — already matched what the gateway says
+            // the reply was. A mismatch is corrected by the replace below.
+            android.util.Log.i(
+                "R1Hermes",
+                if (streamBuffer.toString() == finalText) "stream matched final reply (${finalText.length} chars)"
+                else "stream differed from final reply (${streamBuffer.length} vs ${finalText.length} chars) — replaced",
+            )
             streamBuffer.setLength(0)
             streamBuffer.append(finalText)
         }
         flushStream()
         streamStart = -1
+        streamEnd = -1
         streamBuffer.setLength(0)
     }
 
