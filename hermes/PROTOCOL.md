@@ -1,8 +1,9 @@
 # Hermes gateway protocol
 
 Notes taken from the Hermes Agent source on the `Ryzen` host
-(`~/.hermes/hermes-agent`, NousResearch/hermes-agent @ `26b3918`). This is what
-the R1 client implements against.
+(`~/.hermes/hermes-agent`, NousResearch/hermes-agent @ `26b3918`), and rechecked
+on the `giraffe` host @ `a6d60eda2a` (2026-12-01) for the reconnect section
+below. This is what the R1 client implements against.
 
 ## Deployment (verified end to end)
 
@@ -92,6 +93,25 @@ Additional server-side gates that will close the socket:
 | 4408 | client guard |
 
 `_DASHBOARD_EMBEDDED_CHAT_ENABLED` must be on or `/api/ws` closes with 4403.
+
+**Measured 2026-12-08** (curl through the public hostname):
+
+| Request | Status |
+| --- | --- |
+| WS upgrade, valid Access, `?token=` wrong | **HTTP 403**, empty `text/plain` body — not a 4401 close |
+| WS upgrade, valid Access, `?token=` right, `&profile=r1` | 101 |
+| REST `/api/sessions`, no / wrong session token | 401 `{"detail":"Unauthorized"}` |
+| REST `/api/sessions`, session token | 200 |
+
+So a 403 on the upgrade does not by itself mean Access refused it. The R1
+client follows a refused upgrade with one REST call carrying the same
+credentials: 403 there is Access, 401 is the session token.
+
+Also observed the same day: requests **without** any `CF-Access-*` header,
+from the host itself and from a home-network PC, reached Hermes (401 from the
+origin) instead of being stopped by Access with 403. Either the Access
+application does not cover the hostname or a bypass rule matches those
+networks. Not resolved here — it is server-side configuration.
 
 ## Requests (client → server)
 
@@ -246,3 +266,34 @@ credential on a device with no meaningful app isolation.
   a protocol path (`voice.status`, `voice.transcript`, `wake.detected`).
 - Reconnect must re-mint a ticket and re-`session.resume`; `inflight` in the
   resume result carries a turn that was streaming when the socket dropped.
+  See "Reconnecting" below for the exact shape.
+
+## Reconnecting
+
+Checked against `tui_gateway/session_auto_continue.py` (`_inflight_snapshot`)
+and `methods_session.py` on `giraffe`.
+
+`inflight` is `null` when no turn is open, otherwise:
+
+```
+{ "assistant": "<reply so far>", "streaming": bool, "user": "<prompt>",
+  "error"?: str, "status"?: "error", "recoverable"?: bool, "corrections"?: [...] }
+```
+
+`assistant` accumulates every `message.delta` the gateway has produced
+(`_append_inflight_delta`), so after a drop it is the whole reply so far, not
+the part the client missed. The client replaces its partial text with it and
+keeps the stream open for the deltas that follow.
+
+Once the turn ends, `_clear_inflight_turn` drops it. A turn that finished while
+the socket was down therefore shows up only in `messages`, so a client that
+asks with `omit_messages: true` loses it. The R1 sets `omit_messages` on a
+reattach only when no reply was under way.
+
+`session.activate` and `session.resume` both take `omit_messages`. The R1 tries
+`activate` first on a reattach (a live session not yet in `state.db` answers
+only to it) and falls back to `resume` with `profile`.
+
+`/api/ws` does not read a `profile` query parameter. The client sends
+`&profile=r1` on the upgrade anyway, but the profile that counts is the RPC
+parameter on `session.create` / `session.resume`.

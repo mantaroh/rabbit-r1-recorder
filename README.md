@@ -138,6 +138,32 @@ npx wrangler d1 migrations apply r1-lifelog --remote && npx wrangler deploy
 The `&&` matters. Chaining with `;` has twice deployed code against a schema
 that had not been migrated.
 
+### Hermes credentials
+
+The chat client needs four values — base URL, the Cloudflare Access service
+token (id and secret) and the Hermes session token — plus a profile, `r1` by
+default. The device has no keyboard, so they arrive as a JSON file written into
+the app's private directory from stdin, which keeps them off every command
+line:
+
+```bash
+# keys are the SharedPreferences names; any subset updates just those
+printf '%s' "$JSON" | adb shell "run-as com.r1.audioprobe sh -c 'cat > files/hermes-import.json'"
+adb shell am start -n com.r1.audioprobe/.MainActivity --ez autostart true
+```
+
+```json
+{ "base_url": "https://…", "access_client_id": "…", "access_client_secret": "…",
+  "session_token": "…", "profile": "r1" }
+```
+
+`Settings` applies the file on the next start and deletes it; a malformed one
+is renamed to `hermes-import.rejected`, and only key names are ever logged.
+On the host, the Access pair is in `~/.hermes/CloudflareAccessSecrets.txt` and
+the session token in `~/.hermes/hermes-serve.env`. `run-as` needs a debuggable
+build, which `assembleDebug` is. The Hermes settings screen shows which values
+are set and the host, never the values.
+
 ## Security notes
 
 **The device is not a trust boundary.** CarrotOS exposes an **unauthenticated
