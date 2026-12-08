@@ -46,6 +46,7 @@ class MainActivity : Activity() {
     private lateinit var accessSecretField: EditText
     private lateinit var sessionTokenField: EditText
     private lateinit var profileField: EditText
+    private lateinit var summaryView: TextView
     private lateinit var logView: TextView
     private lateinit var scroller: ScrollView
 
@@ -55,17 +56,23 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
-        client = HermesClient(settings)
+        client = HermesClient(settings, this)
         setContentView(buildUi())
         loadFields()
 
         client.setListener(object : HermesClient.Listener {
             override fun onState(state: HermesClient.State, detail: String?) {
                 log("  state: $state" + (detail?.let { " — $it" } ?: ""))
+                if (state == HermesClient.State.FAILED || state == HermesClient.State.RECONNECTING) {
+                    detail?.let { renderSummary("failed: $it") }
+                    // A test is one attempt; the backoff loop belongs to the chat.
+                    if (state == HermesClient.State.RECONNECTING) client.disconnect()
+                }
             }
 
             override fun onReady(payload: JSONObject) {
                 log("  ✓ gateway.ready received — WebSocket OK")
+                renderSummary("connected")
                 client.call("session.active_list") { result, error ->
                     if (error != null) {
                         log("  ✗ session.active_list: $error")
@@ -106,6 +113,16 @@ class MainActivity : Activity() {
         root.addView(button("← Back") { saveFields(); finish() })
 
         root.addView(heading("Hermes connection"))
+
+        // What is configured, never what it is set to. Credentials arrive by
+        // import (README "Hermes credentials"); the fields below only change
+        // them, and an empty field keeps the stored value.
+        summaryView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+        }
+        root.addView(summaryView)
 
         baseUrlField = field(root, "Base URL", InputType.TYPE_TEXT_VARIATION_URI)
         accessIdField = field(root, "CF-Access-Client-Id", InputType.TYPE_CLASS_TEXT)
@@ -218,20 +235,46 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------- settings ----
 
+    /**
+     * The credential fields start empty: loading a secret into a field, even a
+     * masked one, puts it one long-press or screenshot away. Base URL and
+     * profile are not secret and are shown as they are.
+     */
     private fun loadFields() {
         baseUrlField.setText(settings.baseUrl)
-        accessIdField.setText(settings.accessClientId)
-        accessSecretField.setText(settings.accessClientSecret)
-        sessionTokenField.setText(settings.sessionToken)
+        accessIdField.setText("")
+        accessSecretField.setText("")
+        sessionTokenField.setText("")
         profileField.setText(settings.profile)
+        renderSummary(null)
     }
 
+    /** Empty means "leave as it is", so a save never wipes an imported credential. */
     private fun saveFields() {
-        settings.baseUrl = baseUrlField.text.toString()
-        settings.accessClientId = accessIdField.text.toString()
-        settings.accessClientSecret = accessSecretField.text.toString()
-        settings.sessionToken = sessionTokenField.text.toString()
-        settings.profile = profileField.text.toString()
+        baseUrlField.text.toString().takeIf { it.isNotBlank() }?.let { settings.baseUrl = it }
+        accessIdField.text.toString().takeIf { it.isNotBlank() }?.let { settings.accessClientId = it }
+        accessSecretField.text.toString().takeIf { it.isNotBlank() }?.let { settings.accessClientSecret = it }
+        sessionTokenField.text.toString().takeIf { it.isNotBlank() }?.let { settings.sessionToken = it }
+        profileField.text.toString().takeIf { it.isNotBlank() }?.let { settings.profile = it }
+        accessIdField.setText("")
+        accessSecretField.setText("")
+        sessionTokenField.setText("")
+        renderSummary(null)
+    }
+
+    private var lastResult: String? = null
+
+    private fun renderSummary(result: String?) {
+        if (result != null) lastResult = result
+        fun mark(value: String) = if (value.isNotEmpty()) "set" else "NOT SET"
+        val access = if (settings.accessClientId.isNotEmpty() && settings.accessClientSecret.isNotEmpty()) "set" else "NOT SET"
+        summaryView.text = buildString {
+            appendLine("host     " + settings.host.ifEmpty { "NOT SET" })
+            appendLine("profile  " + settings.profile)
+            appendLine("access   $access")
+            appendLine("token    " + mark(settings.sessionToken))
+            append("status   ").append(lastResult ?: if (settings.isConfigured) "configured, untested" else "not configured")
+        }
     }
 
     // ------------------------------------------------------ diagnostics ----
@@ -245,6 +288,7 @@ class MainActivity : Activity() {
             if (error != null) {
                 log("  ✗ $error")
                 log("connection test failed at the HTTP hop")
+                renderSummary("failed: $error")
                 return@health
             }
             log("  ✓ hermes ${health?.version ?: "?"} (auth_required=${health?.authRequired})")
