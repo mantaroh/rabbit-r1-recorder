@@ -51,7 +51,7 @@ class SessionsActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
-        client = HermesClient(settings)
+        client = HermesClient(settings, this)
         setContentView(buildUi())
 
         client.setListener(object : HermesClient.Listener {

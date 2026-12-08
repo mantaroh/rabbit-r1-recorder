@@ -1,5 +1,10 @@
 package com.r1.hermes
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -28,21 +33,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * - **The socket will drop** — this is a handheld on Wi-Fi — so reconnect is
  *   built in, and the owner re-issues `session.resume` from [Listener.onReady].
  */
-class HermesClient(private val settings: Settings) {
+class HermesClient(private val settings: Settings, context: Context? = null) {
 
     companion object {
         private const val TAG = "R1Hermes"
         private const val BACKOFF_MIN_MS = 1_000L
         private const val BACKOFF_MAX_MS = 30_000L
         private const val CALL_TIMEOUT_MS = 60_000L
-
-        /** Close codes the gateway uses to reject an upgrade. */
-        private val FATAL_CLOSE_CODES = mapOf(
-            4401 to "authentication rejected (session token)",
-            4403 to "refused by host/origin guard, or embedded chat disabled",
-            4404 to "embedded chat disabled",
-            4408 to "client guard",
-        )
     }
 
     enum class State { IDLE, CONNECTING, CONNECTED, RECONNECTING, FAILED }
@@ -72,6 +69,36 @@ class HermesClient(private val settings: Settings) {
     @Volatile private var wantConnection = false
     @Volatile private var backoffMs = BACKOFF_MIN_MS
 
+    /** Why the last attempt failed, for a screen that opens after the fact. */
+    @Volatile var lastFailure: Failure? = null
+        private set
+
+    private val connectivity =
+        context?.applicationContext?.getSystemService(ConnectivityManager::class.java)
+
+    /**
+     * Coming back from airplane mode or a dead Wi-Fi, the backoff may be
+     * sitting on a 30 second wait. A network that validates is the best
+     * signal there is that the next attempt will work, so take it now.
+     */
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            main.post {
+                // socket == null: waiting out a backoff. An attempt already in
+                // flight is left alone — a returning network fires this more
+                // than once, and each call would restart the handshake.
+                if (wantConnection && state == State.RECONNECTING && socket == null) {
+                    log("network available — reconnecting now")
+                    main.removeCallbacksAndMessages(RETRY_TOKEN)
+                    backoffMs = BACKOFF_MIN_MS
+                    openSocket()
+                }
+            }
+        }
+    }
+    private var watchingNetwork = false
+    private val RETRY_TOKEN = Any()
+
     fun setListener(l: Listener?) { listener = l }
 
     fun currentState(): State = state
@@ -79,12 +106,32 @@ class HermesClient(private val settings: Settings) {
     fun connect() {
         wantConnection = true
         backoffMs = BACKOFF_MIN_MS
+        watchNetwork(true)
         openSocket()
+    }
+
+    private fun watchNetwork(on: Boolean) {
+        val cm = connectivity ?: return
+        if (on == watchingNetwork) return
+        watchingNetwork = on
+        runCatching {
+            if (on) {
+                cm.registerNetworkCallback(
+                    NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build(),
+                    networkCallback,
+                )
+            } else {
+                cm.unregisterNetworkCallback(networkCallback)
+            }
+        }
     }
 
     fun disconnect() {
         wantConnection = false
-        main.removeCallbacksAndMessages(null)
+        watchNetwork(false)
+        main.removeCallbacksAndMessages(RETRY_TOKEN)
         socket?.close(1000, "client closing")
         socket = null
         failAllPending("disconnected")
@@ -93,9 +140,11 @@ class HermesClient(private val settings: Settings) {
 
     private fun openSocket() {
         if (!settings.isConfigured) {
-            setState(State.FAILED, "base URL or session token not set")
+            setState(State.FAILED, "not configured — import hermes-import.json (see README)")
             return
         }
+        // A socket replaced mid-backoff (network callback) must not report on its way out.
+        socket?.let { old -> socket = null; old.cancel() }
 
         setState(if (state == State.IDLE) State.CONNECTING else State.RECONNECTING, null)
 
@@ -104,14 +153,17 @@ class HermesClient(private val settings: Settings) {
         // Cloudflare Access service token reaches the edge.
         settings.accessHeaders().forEach { (k, v) -> builder.header(k, v) }
 
-        socket = http.newWebSocket(builder.build(), object : WebSocketListener() {
+        val self = http.newWebSocket(builder.build(), object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== socket) return
                 backoffMs = BACKOFF_MIN_MS
+                lastFailure = null
                 setState(State.CONNECTED, null)
                 log("ws open (${response.code})")
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== socket) return
                 // A single frame may carry a coalesced batch.
                 text.split('\n').forEach { line ->
                     val trimmed = line.trim()
@@ -125,38 +177,80 @@ class HermesClient(private val settings: Settings) {
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                handleDrop(code, reason, null)
+                if (ws !== socket) return
+                handleDrop(
+                    Failure.fromClose(code, reason)
+                        ?: Failure("closed ($code${if (reason.isNotEmpty()) " $reason" else ""})", retry = true)
+                )
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                handleDrop(response?.code ?: -1, response?.message ?: "", t)
+                if (ws !== socket) return
+                // A refused upgrade arrives here with the HTTP response: that
+                // status names the hop (403 Access, 401 Hermes, 530 tunnel).
+                val failure = if (response != null) {
+                    if (response.code == 403) {
+                        diagnoseUpgrade403()
+                    } else {
+                        val body = runCatching { response.peekBody(2048).string() }.getOrDefault("")
+                        Failure.fromHttp(response.code, body)
+                    }
+                } else {
+                    Failure.fromThrowable(t)
+                }
+                handleDrop(failure)
             }
         })
+        socket = self
     }
 
-    private fun handleDrop(code: Int, reason: String, t: Throwable?) {
-        failAllPending("connection lost")
-
-        val fatal = FATAL_CLOSE_CODES[code]
-        val detail = when {
-            fatal != null -> "$code: $fatal"
-            // 403 on the upgrade is Access, not Hermes — the token never reached the gateway.
-            code == 403 -> "403: rejected by Cloudflare Access (service token)"
-            t != null -> t.message ?: t.javaClass.simpleName
-            reason.isNotEmpty() -> "$code: $reason"
-            else -> "closed ($code)"
+    /**
+     * A 403 on the upgrade has two authors. Cloudflare Access sends it for a
+     * bad service token; Hermes sends it, with an empty body, for a bad
+     * `?token=` — measured 2026-12-08: it refuses before accepting, so the
+     * 4401 close code never happens for a wrong token. The same credentials
+     * on a REST route split them: Access still says 403, Hermes says 401.
+     * Runs on OkHttp's thread, which is already off the main one.
+     */
+    private fun diagnoseUpgrade403(): Failure {
+        val code = runCatching {
+            val request = settings.applyAuth(
+                Request.Builder().url(settings.httpUrl("/api/sessions")).get()
+            ).build()
+            http.newCall(request).execute().use { it.code }
+        }.getOrElse { return Failure.fromHttp(403) }
+        return when (code) {
+            403 -> Failure.fromHttp(403)
+            401 -> Failure.fromHttp(401)
+            else -> Failure("403 Hermes: socket refused although REST answers $code — origin/host guard?", retry = false)
         }
+    }
+
+    private fun handleDrop(failure: Failure) {
+        failAllPending("connection lost")
+        socket = null
+        val detail = settings.mask(failure.message)
+        lastFailure = failure.copy(message = detail)
         log("ws down — $detail")
 
-        if (fatal != null || !wantConnection) {
-            setState(if (wantConnection) State.FAILED else State.IDLE, detail)
+        if (!wantConnection) {
+            setState(State.IDLE, detail)
+            return
+        }
+        if (!failure.retry) {
+            // A rejected credential does not heal itself; retrying only fills the log.
+            setState(State.FAILED, detail)
             return
         }
 
         setState(State.RECONNECTING, detail)
         val delay = backoffMs
         backoffMs = (backoffMs * 2).coerceAtMost(BACKOFF_MAX_MS)
-        main.postDelayed({ if (wantConnection) openSocket() }, delay)
+        main.postAtTime(
+            { if (wantConnection && socket == null) openSocket() },
+            RETRY_TOKEN,
+            android.os.SystemClock.uptimeMillis() + delay,
+        )
     }
 
     private fun dispatch(line: String) {
@@ -184,6 +278,7 @@ class HermesClient(private val settings: Settings) {
             val type = params.optString("type")
             val payload = params.optJSONObject("payload") ?: JSONObject()
             if (type == "gateway.ready") {
+                log("gateway.ready")
                 main.post { listener?.onReady(payload) }
             }
             main.post { listener?.onEvent(type, payload) }
@@ -241,7 +336,8 @@ class HermesClient(private val settings: Settings) {
     }
 
     private fun log(line: String) {
-        Log.i(TAG, line)
-        main.post { listener?.onLog(line) }
+        val safe = settings.mask(line)
+        Log.i(TAG, safe)
+        main.post { listener?.onLog(safe) }
     }
 }
