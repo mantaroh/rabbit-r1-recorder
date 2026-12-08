@@ -48,7 +48,12 @@ class Transcriber(private val settings: Settings) {
             main.post {
                 outcome.fold(
                     onSuccess = { callback(it, null) },
-                    onFailure = { callback(null, it.message ?: it.javaClass.simpleName) },
+                    onFailure = {
+                        val failure = (it as? FailureException)?.failure
+                            ?: if (it is IllegalArgumentException) Failure(it.message ?: "bad recording", false)
+                            else Failure.fromThrowable(it)
+                        callback(null, settings.mask(failure.message))
+                    },
                 )
             }
         }, "hermes-transcribe").start()
@@ -73,13 +78,12 @@ class Transcriber(private val settings: Settings) {
         val builder = Request.Builder()
             .url(settings.httpUrl("/api/audio/transcribe", "profile=" + settings.profile))
             .post(body)
-            .header("X-Hermes-Session-Token", settings.sessionToken)
-        settings.accessHeaders().forEach { (k, v) -> builder.header(k, v) }
+        settings.applyAuth(builder)
 
         http.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw IllegalStateException(describeFailure(response.code, text))
+                throw FailureException(Failure.fromHttp(response.code, text))
             }
             val json = JSONObject(text)
             if (!json.optBoolean("ok")) {
@@ -93,23 +97,6 @@ class Transcriber(private val settings: Settings) {
                 provider = if (json.isNull("provider")) null
                 else json.optString("provider").ifEmpty { null },
             )
-        }
-    }
-
-    /** Each hop fails with its own status; saying which one saves a lot of guessing. */
-    private fun describeFailure(code: Int, body: String): String {
-        val detail = runCatching { JSONObject(body).optString("detail") }.getOrNull().orEmpty()
-        return when (code) {
-            403 -> "403 — blocked by Cloudflare Access; check the service token"
-            401 -> "401 — Hermes rejected the session token"
-            400 -> if (detail.contains("Host", ignoreCase = true)) {
-                "400 — Host header rejected; set the tunnel's HTTP Host Header to localhost"
-            } else {
-                "400 — $detail"
-            }
-            413 -> "413 — recording exceeds the 25 MiB limit"
-            502 -> "502 — tunnel reached Cloudflare but hermes serve is not running"
-            else -> "$code — ${detail.ifEmpty { body.take(160) }}"
         }
     }
 }

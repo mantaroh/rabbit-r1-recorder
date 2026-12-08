@@ -29,12 +29,11 @@ class HermesHttp(private val settings: Settings) {
     fun health(callback: (Health?, String?) -> Unit) {
         Thread({
             val outcome = runCatching {
-                val builder = Request.Builder().url(settings.httpUrl("/api/health")).get()
-                settings.accessHeaders().forEach { (k, v) -> builder.header(k, v) }
+                val builder = settings.applyAuth(Request.Builder().url(settings.httpUrl("/api/health")).get())
 
                 http.newCall(builder.build()).execute().use { response ->
                     val text = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) throw IllegalStateException(explain(response.code, text))
+                    if (!response.isSuccessful) throw FailureException(Failure.fromHttp(response.code, text))
                     val json = JSONObject(text)
                     Health(
                         ok = json.optBoolean("ok"),
@@ -46,19 +45,12 @@ class HermesHttp(private val settings: Settings) {
             main.post {
                 outcome.fold(
                     onSuccess = { callback(it, null) },
-                    onFailure = { callback(null, it.message ?: it.javaClass.simpleName) },
+                    onFailure = { callback(null, settings.mask(describe(it))) },
                 )
             }
         }, "hermes-health").start()
     }
 
-    private fun explain(code: Int, body: String): String = when (code) {
-        403 -> "403 — Cloudflare Access rejected the service token"
-        302 -> "302 — Access redirected to login; the policy action must be Service Auth, not Allow"
-        502 -> "502 — through the tunnel, but nothing is listening on the origin port"
-        530, 1033 -> "$code — the tunnel is not connected"
-        400 -> "400 — ${JSONObject(body).optString("detail", body.take(120))}"
-        404 -> "404 — reached Cloudflare but no route matches this hostname"
-        else -> "$code — ${body.take(160)}"
-    }
+    private fun describe(t: Throwable): String =
+        (t as? FailureException)?.failure?.message ?: Failure.fromThrowable(t).message
 }
