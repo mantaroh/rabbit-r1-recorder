@@ -31,7 +31,7 @@ import { captionPromptFor, CAPTION_PROMPT_R1 } from "./caption-prompt";
 import { CAPTION_MODEL, captionInput, captionTextOf } from "./caption-model";
 import { recaptionBatches, recaptionCutoff } from "./recaption";
 import { groupPhotos, type PhotoGroup, type PhotoRow } from "./day-group";
-import { dayEntries, pageOf, perPageOf, segmentText, type SegmentHead } from "./day-page";
+import { dayEntries, deviceLabel, pageOf, perPageOf, segmentText, type SegmentHead } from "./day-page";
 import { retimeTargets } from "./retime";
 import { mergeResults, type SearchHit } from "./search-merge";
 import { readDesktopPhoto, photoText } from "./desktop-photo";
@@ -111,7 +111,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
-      return json({ ok: true, desktop_upload: 1 });
+      return json({ ok: true, desktop_upload: 1, desktop_audio: 1 });
     }
 
     const denied = await authorise(request, env, url);
@@ -398,6 +398,8 @@ const DEVICE_ROUTES: Array<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/v1\/cue$/ },
 ];
 
+const DESKTOP_AUDIO_DEVICE = /^pc-[A-Za-z0-9]{1,32}-(mic|out)$/;
+
 function principalFor(request: Request, env: Env): Principal | null {
   const header = request.headers.get("authorization") ?? "";
   const presented = header.startsWith("Bearer ") ? header.slice(7) : "";
@@ -465,6 +467,12 @@ async function authorise(request: Request, env: Env, url: URL): Promise<Response
   if (who === "desktop") {
     if (request.method === "PUT" && /^\/v1\/photos\/[A-Za-z0-9_-]{8,64}$/.test(url.pathname)
         && url.searchParams.get("source") === "desktop") return null;
+    // 会議の録音。自分（-mic）と相手（-out）の2本だけ。id を PC の形式に絞るのは、
+    // R1 の id は時刻から作られて推測でき、失敗した行は上書きされるから。
+    // sync=1 は Whisper を待たせる R1 の呼びかけ用で、会議の録音には要らない。
+    if (request.method === "PUT" && /^\/v1\/segments\/pca_[0-9a-f]{32}$/.test(url.pathname)
+        && DESKTOP_AUDIO_DEVICE.test(url.searchParams.get("device_id") ?? "")
+        && url.searchParams.get("kind") !== "query" && url.searchParams.get("sync") !== "1") return null;
     return json({ error: "forbidden for this credential", path: url.pathname }, 403);
   }
 
@@ -777,10 +785,10 @@ async function dayView(env: Env, url: URL): Promise<Response> {
   if (url.searchParams.has("page")) return dayPage(env, url, date, from, to);
 
   const segments = await env.DB.prepare(
-    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio
+    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio, device_id
        FROM segments
       WHERE started_epoch >= ?1 AND started_epoch < ?2 AND kind = 'lifelog'
-      ORDER BY started_epoch ASC
+      ORDER BY started_epoch ASC, device_id ASC  -- 同じ時刻の会議録音は自分(-mic)→相手(-out)
       LIMIT 2000`,
   )
     .bind(from, to)
@@ -857,7 +865,7 @@ async function dayPage(env: Env, url: URL, date: string, from: number, to: numbe
   const audioOnly = url.searchParams.get("only") === "audio";
 
   const segments = await env.DB.prepare(
-    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio
+    `SELECT segment_id, started_at, status, transcript, stock_phrase, voiced_ratio, device_id
        FROM segments
       WHERE started_epoch >= ?1 AND started_epoch < ?2 AND kind = 'lifelog'
       ORDER BY started_epoch ASC
@@ -940,6 +948,8 @@ function audioEntry(row: SegmentHead) {
     status: row.status,
     voiced: row.voiced_ratio,
     text: segmentText(row),
+    device_id: row.device_id ?? null,
+    label: deviceLabel(row.device_id),
   };
 }
 
@@ -1142,6 +1152,7 @@ async function talkVolume(env: Env, url: URL): Promise<Response> {
                   AND speech_ratio >= ?4 THEN 1 ELSE 0 END) AS spoken
        FROM segments
       WHERE kind = 'lifelog' AND started_epoch >= ?1
+        AND device_id NOT LIKE 'pc-%'  -- PC の会議録音は同じ分を2本持つので数えない
       GROUP BY day_index
       ORDER BY day_index ASC`,
   )
@@ -2113,7 +2124,7 @@ export async function contextData(env: Env, at: string, beforeSec: number, minRa
   const floor = minRatio ?? MIN_SPEECH_RATIO;
 
   const rows = await env.DB.prepare(
-    `SELECT segment_id, started_at, ended_at, transcript, speech_ratio
+    `SELECT segment_id, started_at, ended_at, transcript, speech_ratio, device_id
        FROM segments
       WHERE status = 'transcribed'
         AND transcript IS NOT NULL AND transcript <> ''
@@ -2140,7 +2151,7 @@ export async function contextData(env: Env, at: string, beforeSec: number, minRa
     .bind(fromEpoch, atEpoch)
     .all<any>();
 
-  const segments = rows.results ?? [];
+  const segments = (rows.results ?? []).map((r: any) => ({ ...r, label: deviceLabel(r.device_id) }));
   const photos = photoRows.results ?? [];
   return {
     at,
@@ -2180,7 +2191,7 @@ export async function searchData(env: Env, q: string, rawLimit: number) {
 
   const audioRows = useFts
     ? await env.DB.prepare(
-        `SELECT f.segment_id, f.started_at, s.transcript
+        `SELECT f.segment_id, f.started_at, s.transcript, s.device_id
            FROM segments_fts f
            JOIN segments s ON s.segment_id = f.segment_id
           WHERE segments_fts MATCH ?1
@@ -2192,7 +2203,7 @@ export async function searchData(env: Env, q: string, rawLimit: number) {
         .bind(quoted, limit, MIN_SPEECH_RATIO)
         .all<any>()
     : await env.DB.prepare(
-        `SELECT segment_id, started_at, transcript
+        `SELECT segment_id, started_at, transcript, device_id
            FROM segments
           WHERE transcript LIKE ?1 ESCAPE '\\'
             AND stock_phrase = 0
@@ -2241,6 +2252,8 @@ export async function searchData(env: Env, q: string, rawLimit: number) {
     at: r.started_at,
     text: String(r.transcript ?? ""),
     source: null,
+    device_id: r.device_id ?? null,
+    label: deviceLabel(r.device_id),
   }));
 
   const photos: SearchHit[] = (photoRows.results ?? []).map((r: any) => ({

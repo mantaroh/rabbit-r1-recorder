@@ -313,7 +313,7 @@ function renderEntry(e) {
     ? \`<div class="text">\${escapeHtml(e.text)}</div>\`
     : \`<div class="muted">\${e.status === 'silent' ? '無音（文字起こしなし）' : '発話なし'}</div>\`;
   const del = '<button type="button" class="del" data-del="segments" data-id="' + escapeHtml(e.id) + '" title="この音声を削除">削除</button>';
-  return \`<div class="entry">\${renderHead(e, '音声', del)}
+  return \`<div class="entry">\${renderHead(e, e.label || '音声', del)}
     \${body}
     <audio preload="none" controls src="/v1/media/audio/\${encodeURIComponent(e.id)}"></audio></div>\`;
 }
@@ -407,7 +407,7 @@ async function runSearch(q) {
           // R1 は周囲の様子、眼鏡は見ていたもので、同じ主張ではない。
           shots: [{ id: x.id, label: x.source === 'desktop' ? 'PC' : x.source === 'glasses' ? '眼鏡' : 'R1', caption: x.text }],
         }
-      : { kind: 'audio', at: x.at, id: x.id, text: x.text, status: 'transcribed' });
+      : { kind: 'audio', at: x.at, id: x.id, text: x.text, status: 'transcribed', label: x.label });
   window.__entries = entries;
   draw(entries, \`「\${q}」: \${entries.length} 件（音声 \${d.audio_matched} · 写真 \${d.photo_matched}）\`);
 }

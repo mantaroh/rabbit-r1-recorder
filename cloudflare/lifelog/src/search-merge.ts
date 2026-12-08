@@ -14,6 +14,9 @@ export interface SearchHit {
   text: string;
   /** `r1` | `glasses` | `desktop` for images; null for audio. */
   source: string | null;
+  /** Audio only: the recording device, and 「PC · 自分」/「PC · 相手」 for a PC meeting. */
+  device_id?: string | null;
+  label?: string | null;
 }
 
 /**

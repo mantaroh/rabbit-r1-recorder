@@ -684,7 +684,7 @@ async function todaysLog(env: NudgeEnv, dayStart: number): Promise<LogRow[]> {
 }
 
 /** Minutes since [from] in which Whisper found real words. */
-async function spokenMinutes(
+export async function spokenMinutes(
   env: NudgeEnv,
   from: number,
   minSpeechRatio: number,
@@ -692,6 +692,7 @@ async function spokenMinutes(
   const row = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM segments
       WHERE kind = 'lifelog' AND status = 'transcribed' AND stock_phrase = 0
+        AND device_id NOT LIKE 'pc-%'  -- PC の会議録音は R1 の会話量に入れない
         AND speech_ratio >= ?2 AND started_epoch >= ?1`,
   )
     .bind(from, minSpeechRatio)
@@ -707,7 +708,7 @@ async function spokenMinutes(
  * answer, which is the whole reason a device that already holds the recording
  * is the right place for this.
  */
-async function todaysMaterial(
+export async function todaysMaterial(
   env: NudgeEnv,
   dayStart: number,
   minSpeechRatio: number,
@@ -715,6 +716,7 @@ async function todaysMaterial(
   const rows = await env.DB.prepare(
     `SELECT started_at, transcript FROM segments
       WHERE kind = 'lifelog' AND status = 'transcribed' AND stock_phrase = 0
+        AND device_id NOT LIKE 'pc-%'
         AND speech_ratio >= ?2 AND started_epoch >= ?1
         AND transcript IS NOT NULL AND transcript != ''
       ORDER BY started_epoch DESC LIMIT 30`,

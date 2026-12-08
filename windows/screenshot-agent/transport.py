@@ -58,3 +58,33 @@ def upload(config, row, opener=None):
     if receipt.get("photo_id") != row["id"] or receipt.get("source") != "desktop":
         raise RuntimeError("サーバがPC画像の保存を確認できません。0019とWorkerの更新を確認してください")
     return receipt
+
+
+def upload_segment(config, row, opener=None):
+    """One minute of meeting audio to the same route the R1 uses."""
+    query = parse.urlencode(dict(started_at=row["started_at"], ended_at=row["ended_at"], device_id=row["device_id"],
+                                 codec="wav", sample_rate=16000, channels=1, rms=row["rms"],
+                                 sha256=hashlib.sha256(row["wav"]).hexdigest()))
+    headers = {"Authorization": "Bearer " + config["token"], "Content-Type": "audio/wav"}
+    if config["access_id"]:
+        headers.update({"CF-Access-Client-Id": config["access_id"], "CF-Access-Client-Secret": config["access_secret"]})
+    opener = opener or request.build_opener(NoRedirect())
+    health = request.Request(config["endpoint"].rstrip("/") + "/health",
+                             headers={k: v for k, v in headers.items() if k != "Content-Type"})
+    req = request.Request(config["endpoint"].rstrip("/") + "/v1/segments/" + row["id"] + "?" + query,
+                          data=row["wav"], headers=headers, method="PUT")
+    try:
+        with opener.open(health, timeout=20) as response:
+            if response.status != 200 or json.loads(response.read(65536)).get("desktop_audio") != 1:
+                raise RuntimeError("サーバが会議音声に未対応です。Workerの更新後に再送します")
+        with opener.open(req, timeout=60) as response:
+            if not 200 <= response.status < 300:
+                raise RuntimeError("送信HTTP " + str(response.status))
+            receipt = json.loads(response.read(65536))
+    except error.HTTPError as exc:
+        raise RuntimeError("送信HTTP " + str(exc.code) + "（接続先・認証・サーバを確認してください）") from None
+    except (error.URLError, TimeoutError):
+        raise RuntimeError("サーバに接続できません。再送待ちです") from None
+    if receipt.get("segment_id") != row["id"]:
+        raise RuntimeError("サーバが会議音声の保存を確認できません")
+    return receipt
