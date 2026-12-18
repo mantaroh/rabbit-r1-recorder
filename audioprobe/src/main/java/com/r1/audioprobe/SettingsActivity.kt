@@ -172,6 +172,12 @@ class SettingsActivity : Activity() {
             it.text = if (upload.unmeteredOnly) "Unmetered only: ON" else "Unmetered only: OFF"
         }, wide())
 
+        // Adding a network otherwise means an adb session: the device has no
+        // launcher path to the system settings.
+        column.addView(button("GoTo Wifi settings") {
+            startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+        }, wide())
+
         // Cycles ja → en → auto. Three options do not justify a spinner on a
         // 240 dp panel, and the label always shows the current value.
         column.addView(toggle("Language: ja") {
