@@ -99,6 +99,9 @@ class RealtimeCall(
     @Volatile private var startedAt = 0L
     @Volatile private var idleMs = FALLBACK_IDLE_SECONDS * 1000L
 
+    /** Set once the far side has confirmed the session; see the "error" case. */
+    @Volatile private var live = false
+
     /** True between speech_started and speech_stopped: somebody is mid-sentence. */
     @Volatile private var personSpeaking = false
 
@@ -331,10 +334,39 @@ class RealtimeCall(
                 refresh()
             }
 
-            type == "error" -> Log.w(TAG, "call error: " + message.opt("error"))
+            // The session has said it exists. From here on an error is about
+            // one request, not about the call.
+            type == "session.created" -> live = true
+
+            type == "error" -> {
+                val error = message.optJSONObject("error")
+                Log.w(TAG, "call error: $error")
+                // Before the session exists, an error is the call being turned
+                // away — a key OpenAI will not accept, most often. The socket
+                // stays open for a while afterwards and says nothing more, so
+                // waiting for it to drop left the screen on "connecting" for
+                // twelve seconds before admitting what it already knew.
+                //
+                // After that, errors are ordinary: cancelling a reply that had
+                // already finished is one, and it must not end a conversation.
+                if (!live) fail(refusal(error))
+            }
 
             else -> if (seen.add(type)) Log.i(TAG, "call event: $type")
         }
+    }
+
+    /**
+     * What to show when the session is refused before it starts.
+     *
+     * The message is OpenAI's own and in English; the first words of it are
+     * what tells a bad key from a model that has been renamed, so they are
+     * shown rather than replaced with something that reads better and says
+     * less. Short, because it shares a line with the state.
+     */
+    private fun refusal(error: JSONObject?): String {
+        val said = error?.optString("message").orEmpty().trim()
+        return if (said.isEmpty()) "OpenAI に断られました" else "OpenAI: " + said.take(40)
     }
 
     /**
