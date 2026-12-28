@@ -167,7 +167,14 @@ class Speaker(
      */
     fun flush() {
         generation += 1
-        speakingUntilMs = 0
+        // "Until now", not zero. Zero says the speaker has been quiet for as
+        // long as anyone cares to ask, so a caller that keeps the microphone
+        // shut for a tail after speech — which is every caller — opened it the
+        // instant playback was cut, onto a room still ringing and a capture
+        // buffer still holding the last of it. The live session heard that as
+        // somebody speaking and answered it: tapping to interrupt got a second
+        // reply nobody had asked for.
+        speakingUntilMs = System.currentTimeMillis()
         runCatching {
             track?.pause()
             track?.flush()
