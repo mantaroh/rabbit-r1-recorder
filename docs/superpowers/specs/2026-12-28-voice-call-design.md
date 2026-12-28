@@ -75,7 +75,7 @@
 | **モデル** | `gpt-realtime-2.1-mini`（声かけと同じ） |
 | **最初の一言** | つながったらモデルが短く挨拶する。無言でつながると失敗と見分けがつかないため |
 | **終了条件** | 無音 60 秒、上限 15 分。どちらも Worker が応答に入れて端末へ渡す |
-| **Hermes との関係** | つながない。必要なときに Hermes へ問い合わせる機能は別の変更で足す |
+| **Hermes との関係** | 必要なときだけ `ask_hermes` で問い合わせる（下の「OpenAI Realtime の会話から Hermes へ問い合わせる」） |
 
 声かけ（`NudgeSession.kt`）と部品は共通ですが、クラスは分けました。
 あちらは「3 往復で締める」「締めの一言」「答えたかの報告」が機能そのもので、通話には要らないためです。
@@ -107,6 +107,7 @@ BACKLOG の試算（2026-08 時点の単価）からの計算です。
 | `audioprobe/…/HermesCall.kt` | 新規 | Hermes との通話。聞く → 起こす → 考える → 話すの状態機械 |
 | `audioprobe/…/HermesSpeech.kt` | 新規 | 文字起こしと音声合成の共通の形と、Hermes サーバー向けの実装 |
 | `audioprobe/…/UploadSettings.kt` | 変更 | 最後に使った方式の保存 |
+| `audioprobe/…/HermesAsk.kt` | 新規 | Realtime の会話から Hermes への問い合わせ 1 回分。接続、時間切れ、承認や質問の扱い、文字の整形 |
 
 ## 影響範囲
 
@@ -194,13 +195,72 @@ Hermes は `1.1.1`（commit `4f19896848`）です。設定は何も変えてい�
 > ⚠️ **重要:** 設定が済んでも、返答までの間は長めです。
 > 話し終わりの検出 0.9 秒、文字起こし、Hermes の最初の文 4 秒強、音声合成 2〜3 秒で、合計 8〜10 秒の見込みです（文字起こしと日本語の音声合成は未計測）。
 
+## OpenAI Realtime の会話から Hermes へ問い合わせる
+
+OpenAI Realtime の会話は速い代わりに、何も調べられません。
+モデルに `ask_hermes` という道具を 1 つ持たせ、必要なときだけ Hermes に問い合わせて、答えを喋らせます。
+
+```
+利用者が話す → Realtime のモデルが判断
+   ├ 雑談 → そのまま返事
+   └ 調べ物・記録・頼みごと → 「確認しますね」と喋ってから ask_hermes を呼ぶ
+        → RealtimeCall が呼び出しを受ける → HermesAsk が Hermes に prompt.submit
+        → 返答の全文を受け取り、記号を落として 1,500 文字までに切る
+        → 結果をモデルに返す → モデルが話し言葉にして喋る
+```
+
+| 項目 | 内容 |
+| --- | --- |
+| **道具** | `ask_hermes(question)`。定義と指示文は Worker の `talk.ts` に置く |
+| **呼ぶ判断** | モデルに任せる。雑談では呼ばないよう指示文で絞る |
+| **入り切り** | 端末に Hermes の設定があれば常に入。無ければ道具なしの会話 |
+| **Worker の切り替え** | 端末が `POST /v1/talk/session?tools=hermes` と頼んだときだけ道具つきにする。応答の `tools` で、付けたかどうかを端末に知らせる |
+| **Hermes のセッション** | 通話ごとに 1 つ。最初に聞かれたときに作り、その通話の間は使い回す。Hermes の側の通話とは別 |
+| **待っている間** | 画面は「Hermes に確認中…」。マイクは閉じる |
+| **取りやめ** | 画面タップ。Hermes を止め、モデルには「取りやめた」と返す。何も喋らせない |
+| **承認が要る操作** | 拒否する。結果の先頭に「実行していない。チャットで続けてほしい」と添える |
+| **Hermes からの質問** | Hermes を止め、質問の文を結果として返す。モデルが利用者に尋ね、答えを含めてもう一度呼ぶ |
+| **パスワードなどの入力要求** | 止めて、「通話では続けられない」と返す |
+| **時間切れ** | 45 秒。超えたら Hermes を止め、その旨を返す |
+| **失敗** | Hermes につながらないときは、その旨を返す。通話は続ける |
+
+`?tools=hermes` で分けるのは、道具つきのセッションを、道具を扱えない端末が使うと、モデルが呼び出したまま黙るためです。
+引数を付けない端末には、これまでと同じセッションを返します。
+
+### OpenAI の資料で確かめたこと（2026-12-28）
+
+道具の呼び出しはこのリポジトリで初めて使うので、実装の前に公式の資料を読みました。
+
+| 確かめたこと | 内容 | 出どころ |
+| --- | --- | --- |
+| 道具の付け方 | セッションの `tools` に `{type: "function", name, description, parameters}` を並べる。`tool_choice` の既定は `"auto"` | [client-events の `session.update`](https://developers.openai.com/api/reference/resources/realtime/client-events#session.update) |
+| 呼び出しの届き方 | `response.done` の `response.output` に、`type: "function_call"` の項目が入る。`call_id`、`name`、`arguments`（JSON を文字列にしたもの）を持つ | [server-events の `response.done`](https://developers.openai.com/api/reference/resources/realtime/server-events#response.done) |
+| 結果の返し方 | `conversation.item.create` で `{type: "function_call_output", call_id, output}` を足す。`output` は文字列 | [client-events の `conversation.item.create`](https://developers.openai.com/api/reference/resources/realtime/client-events#conversation.item.create) |
+| 結果を喋らせる | 項目を足しただけでは返答は始まらない。続けて `response.create` を送る | [Realtime conversations の手引き](https://developers.openai.com/api/docs/guides/realtime-conversations) |
+
+資料に書かれていなかった点は、動かして確かめる必要があります。
+
+| 書かれていなかったこと | 今の実装の前提 |
+| --- | --- |
+| 鍵の発行（`/v1/realtime/client_secrets`）のセッションにも、同じ形で道具を付けられるか | 付けられる前提。声かけ・通訳と同じセッションの形に足している |
+| 1 つの返答に、音声と道具の呼び出しの両方が入るか | 入る前提。「確認しますね」の音声はそのまま再生し、返答が終わった時点で呼び出しを拾う |
+| 取りやめた返答に残った呼び出しの扱い | 取りやめた返答（`status: "cancelled"`）の呼び出しは拾わない |
+
+### 確認結果
+
+| 項目 | 結果 |
+| --- | --- |
+| Worker のテスト | 13 ファイル 132 件すべて成功（`test/talk.test.ts` は 18 件。道具つき・道具なしの両方） |
+| Worker の型チェック | 新規のエラーなし（`index.ts:297` のキューの型エラーは変更前からある） |
+| `:audioprobe:compileDebugKotlin` | 成功 |
+| 本番の Worker と実機での動作 | **未確認**。デプロイもインストールもしていない |
+
 ## 残り
 
 | 内容 | 状態 |
 | --- | --- |
-| Hermes サーバーの設定（r1 の OpenAI キー、文字起こしの言語、日本語の声） | 未実施。設定変更の承認待ち |
-| Hermes との会話の実機確認 | 未実施。上の設定が前提 |
-| OpenAI Realtime の会話から Hermes へ問い合わせる機能 | 未着手 |
+| Hermes への問い合わせの実機確認 | 未実施。Worker のデプロイと APK のインストールが前提 |
+| Hermes との会話の発話が要る確認 | 持ち主が通話できることは確認済み。発話の終わりの検出の具合などは未確認 |
 
 ## ターン数
 

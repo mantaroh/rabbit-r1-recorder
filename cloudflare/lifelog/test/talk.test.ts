@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ASK_HERMES,
+  HERMES_TOOL,
   mintTalkSession,
   talkSessionBody,
   talkSessionReply,
+  wantsHermes,
   TALK_IDLE_SECONDS,
   TALK_MAX_SECONDS,
   TALK_MODEL,
@@ -42,6 +45,7 @@ describe("talkSessionReply", () => {
         url: `wss://api.openai.com/v1/realtime?model=${TALK_MODEL}`,
         max_seconds: TALK_MAX_SECONDS,
         idle_seconds: TALK_IDLE_SECONDS,
+        tools: [],
       },
     });
   });
@@ -102,5 +106,76 @@ describe("mintTalkSession", () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("network down"); }));
     const response = await mintTalkSession({ OPENAI_API_KEY: "sk-test" });
     expect(response.status).toBe(502);
+  });
+});
+
+describe("Hermes への問い合わせ", () => {
+  it("は頼まれなければ道具を付けない", () => {
+    const body = talkSessionBody() as any;
+    expect(body.session.tools).toBeUndefined();
+    expect(body.session.tool_choice).toBeUndefined();
+    expect(body.session.instructions).toContain("調べ物はできません");
+    expect(body.session.instructions).not.toContain(ASK_HERMES);
+  });
+
+  it("は頼まれたら道具を 1 つ付け、呼ぶかどうかはモデルに任せる", () => {
+    const body = talkSessionBody(true) as any;
+    expect(body.session.tools).toEqual([HERMES_TOOL]);
+    expect(body.session.tool_choice).toBe("auto");
+    expect(HERMES_TOOL.name).toBe("ask_hermes");
+    expect(HERMES_TOOL.parameters.required).toEqual(["question"]);
+  });
+
+  it("は道具つきの指示文で、調べられないという行を問い合わせの決まりに差し替える", () => {
+    const text = (talkSessionBody(true) as any).session.instructions as string;
+    expect(text).not.toContain("調べ物はできません。分からないことは");
+    expect(text).toContain("雑談、相づち、あなたが自分で答えられることには ask_hermes を使わないでください");
+    expect(text).toContain("短くひとこと言ってください");
+    // 読み上げ向けの決まりは、道具つきでも残る。
+    expect(text).toContain("返事は話し言葉で、短くしてください");
+  });
+
+  it("は道具つきでも音声の設定を変えない", () => {
+    expect((talkSessionBody(true) as any).session.audio).toEqual((talkSessionBody() as any).session.audio);
+  });
+
+  it("は tools=hermes のときだけ道具を付ける", () => {
+    expect(wantsHermes(new URL("https://x/v1/talk/session?tools=hermes"))).toBe(true);
+    expect(wantsHermes(new URL("https://x/v1/talk/session"))).toBe(false);
+    expect(wantsHermes(new URL("https://x/v1/talk/session?tools=other"))).toBe(false);
+    expect(wantsHermes(new URL("https://x/v1/talk/session?tools=hermes,other"))).toBe(false);
+  });
+
+  it("は付けた道具を応答で知らせる", () => {
+    const withTool = talkSessionReply({ value: "ek_abc" }, true);
+    const without = talkSessionReply({ value: "ek_abc" });
+    expect(withTool.ok && withTool.body.tools).toEqual(["hermes"]);
+    expect(without.ok && without.body.tools).toEqual([]);
+  });
+
+  it("は tools=hermes で呼ばれたら、道具つきのセッションを OpenAI に頼む", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ value: "ek_abc" })));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await mintTalkSession(
+      { OPENAI_API_KEY: "sk-test" },
+      new URL("https://lifelog.example/v1/talk/session?tools=hermes"),
+    );
+    expect(((await response.json()) as any).tools).toEqual(["hermes"]);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual(JSON.parse(JSON.stringify(talkSessionBody(true))));
+  });
+
+  it("は引数なしで呼ばれたら、これまでと同じセッションを頼む", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ value: "ek_abc" })));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await mintTalkSession(
+      { OPENAI_API_KEY: "sk-test" },
+      new URL("https://lifelog.example/v1/talk/session"),
+    );
+    expect(((await response.json()) as any).tools).toEqual([]);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual(talkSessionBody());
   });
 });

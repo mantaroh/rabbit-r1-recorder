@@ -23,8 +23,12 @@ interface CallEngine {
      * reply. For a live session it is short enough to miss; for an agent that
      * runs tools it is most of the wait, and a screen that said "listening"
      * through it would be inviting somebody to speak into a closed microphone.
+     *
+     * [CONSULTING] is the live session waiting on Hermes: longer than thinking,
+     * and for a different reason, so it is said differently. The microphone is
+     * shut for it as well.
      */
-    enum class State { CONNECTING, LISTENING, THINKING, SPEAKING, CLOSED, FAILED }
+    enum class State { CONNECTING, LISTENING, THINKING, CONSULTING, SPEAKING, CLOSED, FAILED }
 
     /** A piece of text for the screen, and which side of the call it is from. */
     sealed interface Line
