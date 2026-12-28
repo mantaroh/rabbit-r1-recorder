@@ -213,6 +213,16 @@ class SettingsActivity : Activity() {
             wide(),
         )
 
+        // Was a row on the home screen until 通話 needed one. It is the
+        // connection screen for the chat — host, credentials, a test — and is
+        // opened when one of those changes, which is not most days.
+        column.addView(
+            button("Hermes 接続設定") {
+                startActivity(Intent(this, com.r1.hermes.MainActivity::class.java))
+            },
+            wide(),
+        )
+
         column.addView(button("戻る") { finish() }, wide())
 
         infoView = TextView(this).apply {

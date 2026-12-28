@@ -84,6 +84,18 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- 通話. Like the interpreter it bills by the minute and listens
+             with intent, so it is not exported, not in recents, and ends with
+             the screen that shows it. singleTop so a second launch while a
+             call is up does not start a second one behind it. -->
+        <activity
+            android:name=".CallActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait" />
+
         <!-- 本番: the screen the device is left on during a talk. Not exported
              and not in recents, like the interpreter, because while it is up
              the timelapse and 声かけ are held still; it should exist only
