@@ -42,6 +42,8 @@ class HermesCall(
     private val tts: TextToSpeech,
     private val onState: (CallEngine.State, String?) -> Unit,
     private val onLine: (CallEngine.Line) -> Unit,
+    /** The volume to start at; see [CallEngine.setVolume]. */
+    volume: Int,
 ) : CallEngine {
 
     companion object {
@@ -105,7 +107,7 @@ class HermesCall(
 
     private val main = Handler(Looper.getMainLooper())
     private val client = HermesClient(settings, context)
-    private val speaker = Speaker(context)
+    private val speaker = Speaker(context, volume)
     private val running = AtomicBoolean(false)
 
     private val worker = Executors.newSingleThreadExecutor { runnable ->
@@ -456,6 +458,8 @@ class HermesCall(
         onLine(CallEngine.Said(text))
         utterance?.feed(text)
     }
+
+    override fun setVolume(level: Int) = speaker.setLevel(level)
 
     override fun interrupt() {
         if (!running.get()) return

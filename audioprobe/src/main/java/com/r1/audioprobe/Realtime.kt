@@ -52,7 +52,20 @@ object Realtime {
  * somebody's volume at maximum is the kind of thing discovered by the next
  * notification.
  */
-class Speaker(private val context: Context) {
+class Speaker(
+    private val context: Context,
+    /**
+     * The media volume to hold while this is open, or null for the maximum.
+     *
+     * Null is what 声かけ and the interpreter want: they speak to a room, and
+     * the reasoning above is theirs. 通話 is somebody talking to a device at
+     * arm's length, who may well be doing it late at night, so it names a level
+     * and can change it — see [setLevel].
+     */
+    level: Int? = null,
+) {
+
+    @Volatile private var level: Int? = level
 
     private val player = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "realtime-play").apply { isDaemon = true }
@@ -169,17 +182,38 @@ class Speaker(private val context: Context) {
         releaseVolume()
     }
 
+    /**
+     * Changes the volume this session speaks at, now and for as long as it is
+     * open.
+     *
+     * Safe before [start] — the socket that leads to it opens on its own time —
+     * in which case the level is simply the one claimed when it does. What is
+     * put back by [stop] is untouched either way: it is the volume from before
+     * the session, not from before the last turn of the wheel.
+     */
+    fun setLevel(next: Int) {
+        level = next
+        if (previousVolume == null) return
+        val audio = context.getSystemService(AudioManager::class.java) ?: return
+        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, bounded(audio, next), 0) }
+    }
+
     private fun claimVolume() {
         val audio = context.getSystemService(AudioManager::class.java) ?: return
         runCatching {
             previousVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             audio.setStreamVolume(
                 AudioManager.STREAM_MUSIC,
-                audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+                level?.let { bounded(audio, it) } ?: max,
                 0,
             )
         }
     }
+
+    /** Never silent: a session nobody can hear looks exactly like a broken one. */
+    private fun bounded(audio: AudioManager, wanted: Int): Int =
+        wanted.coerceIn(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
 
     private fun releaseVolume() {
         val restore = previousVolume ?: return

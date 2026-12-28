@@ -41,6 +41,8 @@ class RealtimeCall(
     private val settings: UploadSettings,
     private val onState: (CallEngine.State, String?) -> Unit,
     private val onLine: (CallEngine.Line) -> Unit,
+    /** The volume to start at; see [CallEngine.setVolume]. */
+    volume: Int,
 ) : CallEngine {
 
     companion object {
@@ -78,7 +80,7 @@ class RealtimeCall(
     }
 
     private val http = Realtime.http()
-    private val speaker = Speaker(context)
+    private val speaker = Speaker(context, volume)
     private val running = AtomicBoolean(false)
     @Volatile private var socket: WebSocket? = null
 
@@ -350,6 +352,8 @@ class RealtimeCall(
     }
 
     // ------------------------------------------------------------ control ---
+
+    override fun setVolume(level: Int) = speaker.setLevel(level)
 
     override fun interrupt() {
         if (!running.get()) return
