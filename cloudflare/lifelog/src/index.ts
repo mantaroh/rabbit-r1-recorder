@@ -190,7 +190,7 @@ export default {
     // device talks to OpenAI directly and this hands it the expiring key.
     // Not to be confused with GET /v1/talk, which counts spoken minutes.
     if (request.method === "POST" && url.pathname === "/v1/talk/session") {
-      return mintTalkSession(env);
+      return mintTalkSession(env, url);
     }
     // The device asking whether it may speak first. The thresholds
     // travel as an argument rather than being copied into that module: this

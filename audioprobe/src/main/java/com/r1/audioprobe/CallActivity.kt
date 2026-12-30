@@ -193,6 +193,9 @@ class CallActivity : Activity() {
                 onState = onState,
                 onLine = onLine,
                 volume = volume,
+                // Somebody for the live session to ask, when there is a Hermes
+                // to ask. Without one it is the conversation it always was.
+                hermes = if (hermes.isConfigured) HermesAsk(this, hermes) else null,
             )
         }.also { it.start() }
     }
@@ -293,6 +296,7 @@ class CallActivity : Activity() {
                 CallEngine.State.CONNECTING -> "接続中…"
                 CallEngine.State.LISTENING -> "聞いています"
                 CallEngine.State.THINKING -> "考え中…"
+                CallEngine.State.CONSULTING -> "Hermes に確認中…"
                 CallEngine.State.SPEAKING -> "話しています"
                 CallEngine.State.CLOSED -> "終了"
                 CallEngine.State.FAILED -> detail ?: "接続できません"

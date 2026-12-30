@@ -43,10 +43,22 @@ class RealtimeCall(
     private val onLine: (CallEngine.Line) -> Unit,
     /** The volume to start at; see [CallEngine.setVolume]. */
     volume: Int,
+    /**
+     * Somebody to ask when the conversation needs a fact, or null for a session
+     * that can only talk. See [consult].
+     */
+    private val hermes: HermesAsk? = null,
 ) : CallEngine {
 
     companion object {
         private const val TAG = "R1AudioProbe"
+
+        /**
+         * The tool's name, as the Worker declares it (`ASK_HERMES` in talk.ts).
+         * The two have to agree: a call under a name this does not recognise is
+         * turned down, and the session says it could not find out.
+         */
+        private const val ASK_HERMES = "ask_hermes"
 
         /** Same tail as 声かけ, for the same reason. */
         private const val ECHO_TAIL_MS = 600L
@@ -98,6 +110,17 @@ class RealtimeCall(
     @Volatile private var muted = false
     @Volatile private var startedAt = 0L
     @Volatile private var idleMs = FALLBACK_IDLE_SECONDS * 1000L
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** Whether the Worker put the tool on this session; see [openSocket]. */
+    @Volatile private var toolGranted = false
+
+    /** True while Hermes is working on a question; see [consult]. */
+    @Volatile private var asking = false
+
+    /** The call being answered, so a late result for an old one is dropped. */
+    @Volatile private var askId: String? = null
 
     /** Set once the far side has confirmed the session; see the "error" case. */
     @Volatile private var live = false
@@ -214,6 +237,9 @@ class RealtimeCall(
     }
 
     private fun release() {
+        asking = false
+        askId = null
+        main.post { hermes?.close() }
         RecorderService.audioTap = null
         speaker.stop()
         runCatching { clock.shutdownNow() }
@@ -225,7 +251,10 @@ class RealtimeCall(
     /** The Worker mints the credential; this device never sees the API key. */
     private fun mint(): Minted {
         val request = Request.Builder()
-            .url(settings.baseUrl + "/v1/talk/session")
+            // Asked for only when there is something here to answer the tool
+            // with. A session given a tool nobody answers goes silent on its
+            // first call to it.
+            .url(settings.baseUrl + "/v1/talk/session" + if (hermes != null) "?tools=hermes" else "")
             .post(EMPTY_REQUEST)
             .apply {
                 addHeader("Authorization", "Bearer " + settings.bearer)
@@ -268,6 +297,12 @@ class RealtimeCall(
             .takeIf { it > 0 } ?: FALLBACK_MAX_SECONDS
         idleMs = (session.optInt("idle_seconds", FALLBACK_IDLE_SECONDS)
             .takeIf { it > 0 } ?: FALLBACK_IDLE_SECONDS) * 1000L
+
+        // What the Worker says it granted, not what was asked for: one that
+        // predates the tool ignores the request and says nothing about tools.
+        toolGranted = hermes != null && (session.optJSONArray("tools")?.let { granted ->
+            (0 until granted.length()).any { granted.optString(it) == "hermes" }
+        } ?: false)
 
         val request = Request.Builder()
             .url(session.getString("url"))
@@ -398,6 +433,7 @@ class RealtimeCall(
             type == "response.done" -> {
                 replying = false
                 awaitingSince = 0
+                consult(message.optJSONObject("response"))
                 refresh()
             }
 
@@ -451,12 +487,112 @@ class RealtimeCall(
         return mine.contains(theirs) || theirs.contains(mine)
     }
 
+    // ------------------------------------------------------------- hermes ---
+
+    /**
+     * Looks through a finished reply for a call to `ask_hermes`, and makes it.
+     *
+     * Read from `response.done` rather than from the events that stream the
+     * arguments in: the finished reply lists everything it produced, whole, and
+     * the OpenAI reference documents that list (`response.output`, items of
+     * type `function_call` carrying `call_id`, `name` and `arguments` as a JSON
+     * string). Whatever the model said aloud first — "確認しますね" — is in the
+     * same reply and is already on its way to the speaker.
+     *
+     * Every call found is answered, including the ones turned down. A call
+     * left without an output is a session waiting on it.
+     */
+    private fun consult(response: JSONObject?) {
+        if (response == null || response.optString("status") == "cancelled") return
+        val output = response.optJSONArray("output") ?: return
+
+        for (i in 0 until output.length()) {
+            val item = output.optJSONObject(i) ?: continue
+            if (item.optString("type") != "function_call") continue
+            val callId = item.optString("call_id")
+            if (callId.isEmpty()) continue
+
+            val bridge = hermes
+            val question = runCatching { JSONObject(item.optString("arguments")).optString("question") }
+                .getOrDefault("").trim()
+
+            when {
+                bridge == null || !toolGranted || item.optString("name") != ASK_HERMES ->
+                    answer(callId, "この道具は使えません。", speak = !asking)
+                asking -> answer(callId, "いまは別の問い合わせの途中です。", speak = false)
+                question.isEmpty() -> answer(callId, "質問が空でした。", speak = true)
+                else -> {
+                    Log.i(TAG, "call: asking hermes (${question.length} chars)")
+                    asking = true
+                    askId = callId
+                    lastVoiceAt = System.currentTimeMillis()
+                    // HermesAsk lives on the main thread; this is the socket's.
+                    main.post {
+                        bridge.ask(question) { result ->
+                            if (!running.get() || askId != callId) return@ask
+                            Log.i(TAG, "call: hermes answered (${result.length} chars)")
+                            asking = false
+                            askId = null
+                            answer(callId, result, speak = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Hands a tool's result back, and — when [speak] — asks for it to be said.
+     *
+     * Two messages, as the OpenAI guide has it: the output is an item added to
+     * the conversation (`function_call_output`, matched to the call by
+     * `call_id`, its `output` a plain string), and adding it does not by itself
+     * make the model respond. `response.create` does.
+     */
+    private fun answer(callId: String, text: String, speak: Boolean) {
+        runCatching {
+            socket?.send(
+                JSONObject().apply {
+                    put("type", "conversation.item.create")
+                    put(
+                        "item",
+                        JSONObject()
+                            .put("type", "function_call_output")
+                            .put("call_id", callId)
+                            .put("output", text),
+                    )
+                }.toString(),
+            )
+            if (speak) {
+                awaitingSince = System.currentTimeMillis()
+                socket?.send(JSONObject().put("type", "response.create").toString())
+            }
+        }
+        refresh()
+    }
+
     // ------------------------------------------------------------ control ---
 
     override fun setVolume(level: Int) = speaker.setLevel(level)
 
     override fun interrupt() {
         if (!running.get()) return
+
+        // A tap while Hermes is being asked calls the question off. The call
+        // is still answered — with the fact that nobody waited — and nothing
+        // is said about it: the person tapped because they had something to
+        // say, and the microphone is the thing to give them.
+        val pending = askId
+        if (asking && pending != null) {
+            asking = false
+            askId = null
+            main.post { hermes?.cancel() }
+            answer(pending, HermesAsk.CANCELLED, speak = false)
+            lastVoiceAt = System.currentTimeMillis()
+            refresh()
+            return
+        }
+
         if (!replying && !speaker.speaking()) return
 
         dropAudio = true
@@ -489,7 +625,8 @@ class RealtimeCall(
         if (!running.get()) return
         val now = System.currentTimeMillis()
 
-        if (speaker.speaking() || personSpeaking) lastVoiceAt = now
+        // Waiting on Hermes is not silence: nobody has gone away.
+        if (speaker.speaking() || personSpeaking || asking) lastVoiceAt = now
         if (awaitingSince != 0L && now - awaitingSince > REPLY_WAIT_MS) awaitingSince = 0
 
         refresh()
@@ -507,6 +644,7 @@ class RealtimeCall(
             when {
                 socket == null -> CallEngine.State.CONNECTING
                 speaker.speaking() -> CallEngine.State.SPEAKING
+                asking -> CallEngine.State.CONSULTING
                 awaitingSince != 0L && !personSpeaking -> CallEngine.State.THINKING
                 else -> CallEngine.State.LISTENING
             },
@@ -528,7 +666,10 @@ class RealtimeCall(
      */
     private fun feed(buffer: ShortArray, count: Int) {
         if (!running.get()) return
-        if (speaker.speaking(ECHO_TAIL_MS)) {
+        // Shut while Hermes is being asked, too. Open, it would let somebody
+        // tired of waiting start a second reply, and the answer would then
+        // arrive in the middle of a conversation that had moved on.
+        if (asking || speaker.speaking(ECHO_TAIL_MS)) {
             if (!muted) {
                 muted = true
                 downmix.reset()
