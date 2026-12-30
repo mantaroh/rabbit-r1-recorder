@@ -17,6 +17,7 @@
 import { handleMcp } from "./mcp";
 import { fetchMapAssets, serveMap } from "./map";
 import { interpretTargets, mintInterpretSession } from "./interpret";
+import { mintTalkSession } from "./talk";
 import {
   confirmNudge,
   nudgeDue,
@@ -184,6 +185,12 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/interpret/session") {
       return mintInterpretSession(env, url);
+    }
+    // 通話. The same job as the route above for a different session: the
+    // device talks to OpenAI directly and this hands it the expiring key.
+    // Not to be confused with GET /v1/talk, which counts spoken minutes.
+    if (request.method === "POST" && url.pathname === "/v1/talk/session") {
+      return mintTalkSession(env);
     }
     // The device asking whether it may speak first. The thresholds
     // travel as an argument rather than being copied into that module: this
@@ -386,6 +393,7 @@ const DEVICE_ROUTES: Array<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/v1\/usage$/ },
   { method: "PUT", path: /^\/v1\/usage$/ },
   { method: "POST", path: /^\/v1\/interpret\/session$/ },
+  { method: "POST", path: /^\/v1\/talk\/session$/ },
   // Three for 声かけ, and deliberately not the fourth: /v1/nudge/history reads
   // the whole log back and belongs to a person at the web page, not to the
   // device that only ever needs the next verdict.
