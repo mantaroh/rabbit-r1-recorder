@@ -61,6 +61,9 @@ class Speaker(private val context: Context) {
     private var track: AudioTrack? = null
     private var previousVolume: Int? = null
 
+    /** Bumped by [flush]; audio queued under an older one is dropped unplayed. */
+    @Volatile private var generation = 0
+
     /**
      * Wall-clock instant at which everything queued so far will have finished
      * playing, or 0 when nothing is queued.
@@ -127,8 +130,35 @@ class Speaker(private val context: Context) {
         val now = System.currentTimeMillis()
         speakingUntilMs = maxOf(now, speakingUntilMs) + durationMs
 
+        val queuedIn = generation
         player.execute {
+            // Skipped if [flush] ran while this was waiting its turn: what was
+            // cut off must not start up again a moment later.
+            if (queuedIn != generation) return@execute
             runCatching { track?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) }
+        }
+    }
+
+    /**
+     * Stops talking now, and stays ready to talk again.
+     *
+     * For being interrupted. [stop] is the end of a session — it gives the
+     * volume back and lets go of the track — whereas this drops what is queued
+     * and what is in the buffer and leaves everything else as it was, so the
+     * next thing said starts immediately.
+     *
+     * The generation is what makes it stick: these models send a reply far
+     * faster than it plays, so most of a long answer is sitting in the executor
+     * rather than in the track, and flushing the track alone would silence one
+     * buffer and then carry on with the rest.
+     */
+    fun flush() {
+        generation += 1
+        speakingUntilMs = 0
+        runCatching {
+            track?.pause()
+            track?.flush()
+            track?.play()
         }
     }
 

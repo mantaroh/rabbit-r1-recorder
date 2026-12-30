@@ -53,6 +53,9 @@ class MainActivity : Activity() {
 
         /** Open the chat. Not exported, so a shell has to come through here. */
         const val EXTRA_CHAT = "chat"
+
+        /** Start a call, for the same reason and by the same door. */
+        const val EXTRA_CALL = "call"
     }
 
     /**
@@ -125,6 +128,10 @@ class MainActivity : Activity() {
 
         if (source?.getBooleanExtra(EXTRA_CHAT, false) == true) {
             startActivity(Intent(this, com.r1.hermes.ChatActivity::class.java))
+        }
+
+        if (source?.getBooleanExtra(EXTRA_CALL, false) == true) {
+            startActivity(Intent(this, CallActivity::class.java))
         }
 
         if (source?.getBooleanExtra(EXTRA_AUTOSTART, false) == true) Recorder.start(this)
@@ -208,8 +215,17 @@ class MainActivity : Activity() {
      * belongs behind 設定. 消灯 is used every night, which is what earns it a
      * row; it sits next to 待受 because both are things done on the way to
      * putting the device down.
+     *
+     * 通話 came in at the top and the Hermes connection screen went behind 設定
+     * to make room for it, which is the rule above doing its job: that screen
+     * is opened when a credential changes and at no other time. 通話 and 話す
+     * are the same wish met two ways — one is listened to and one is read — so
+     * they sit together.
      */
     private fun entries() = listOf(
+        Entry({ "通話" }) {
+            startActivity(Intent(this, CallActivity::class.java))
+        },
         Entry({ "話す" }) {
             startActivity(Intent(this, com.r1.hermes.ChatActivity::class.java))
         },
@@ -227,9 +243,6 @@ class MainActivity : Activity() {
         },
         Entry({ "設定" }) {
             startActivity(Intent(this, SettingsActivity::class.java))
-        },
-        Entry({ "Hermes" }) {
-            startActivity(Intent(this, com.r1.hermes.MainActivity::class.java))
         },
     )
 

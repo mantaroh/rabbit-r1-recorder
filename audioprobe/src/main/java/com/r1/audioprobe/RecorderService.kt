@@ -162,6 +162,18 @@ class RecorderService : Service() {
         @Volatile var audioTap: ((ShortArray, Int) -> Unit)? = null
 
         /**
+         * True while 通話 is on screen.
+         *
+         * A double press asks a question, and it does so by taking the
+         * microphone's attention and then putting the chat on top of whatever
+         * is showing. Mid-call that is two conversations at once and the end
+         * of the one that was wanted, so the gesture is ignored for as long as
+         * this is set. Separate from [audioTap] on purpose: the interpreter
+         * holds the tap too, and its behaviour is not being changed here.
+         */
+        @Volatile var callActive = false
+
+        /**
          * Whether the device is in front of an audience; see [CueActivity].
          *
          * Set while the stage screen is up, and it means one thing: nothing
@@ -326,7 +338,11 @@ class RecorderService : Service() {
 
         // The accessibility service is the only thing that sees the side
         // button; it hands the gesture straight over.
-        KeyService.onDoublePress = { now ->
+        KeyService.onDoublePress = press@{ now ->
+            if (callActive) {
+                metrics.write("query", mapOf("state" to "ignored_in_call"))
+                return@press
+            }
             // Asking a question from standby should leave standby, not layer
             // the question screen on top of it. `now` is the second press, so
             // standby opened by the first one is still older and does close.

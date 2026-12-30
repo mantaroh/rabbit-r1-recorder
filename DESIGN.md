@@ -465,7 +465,7 @@ sets it.
 
 Four screens, in the order they are met:
 
-- **Home** is a seven-row menu — 話す, 記録, 通訳, 待受, 消灯, 設定, Hermes — turned through
+- **Home** is a seven-row menu — 通話, 話す, 記録, 通訳, 待受, 消灯, 設定 — turned through
   with the wheel, one row lit at a time. It was a column of small Android
   buttons first, which on this device means the one interaction it is worst at:
   hitting a 30 dp target on a 240 dp panel. The app registers as a HOME
