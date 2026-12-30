@@ -41,6 +41,8 @@ class RealtimeCall(
     private val settings: UploadSettings,
     private val onState: (CallEngine.State, String?) -> Unit,
     private val onLine: (CallEngine.Line) -> Unit,
+    /** The volume to start at; see [CallEngine.setVolume]. */
+    volume: Int,
 ) : CallEngine {
 
     companion object {
@@ -78,7 +80,7 @@ class RealtimeCall(
     }
 
     private val http = Realtime.http()
-    private val speaker = Speaker(context)
+    private val speaker = Speaker(context, volume)
     private val running = AtomicBoolean(false)
     @Volatile private var socket: WebSocket? = null
 
@@ -96,6 +98,18 @@ class RealtimeCall(
     @Volatile private var muted = false
     @Volatile private var startedAt = 0L
     @Volatile private var idleMs = FALLBACK_IDLE_SECONDS * 1000L
+
+    /** Set once the far side has confirmed the session; see the "error" case. */
+    @Volatile private var live = false
+
+    /** Which dial this is. Bumped by [refused]; older sockets are ignored. */
+    @Volatile private var attempt = 0
+
+    /** Whether the one second chance has been used; see [refused]. */
+    @Volatile private var retried = false
+
+    /** Whether the speaker and the timers have been started for this call. */
+    @Volatile private var opened = false
 
     /** True between speech_started and speech_stopped: somebody is mid-sentence. */
     @Volatile private var personSpeaking = false
@@ -131,17 +145,56 @@ class RealtimeCall(
         startedAt = System.currentTimeMillis()
         lastVoiceAt = startedAt
         move(CallEngine.State.CONNECTING)
+        connect()
+    }
 
-        worker.execute {
-            val session = runCatching { mint() }.getOrElse { Minted(null, "ネットワークに届きません") }
-            val json = session.json
-            if (json == null) {
-                fail(session.why)
-                return@execute
+    /** Asks the Worker for a key and dials with it. Once, or once more; see [refused]. */
+    private fun connect() {
+        runCatching {
+            worker.execute {
+                val session = runCatching { mint() }.getOrElse { Minted(null, "ネットワークに届きません") }
+                val json = session.json
+                if (json == null) {
+                    fail(session.why)
+                    return@execute
+                }
+                if (!running.get()) return@execute
+                openSocket(json)
             }
-            if (!running.get()) return@execute
-            openSocket(json)
         }
+    }
+
+    /**
+     * OpenAI turned the call away before it began.
+     *
+     * Tried again, once, with a new key. The one time this was seen on the
+     * device — "Invalid realtime token", for a key minted a second earlier —
+     * the very next call went through, which is what a fault in one key rather
+     * than in the account looks like. A second refusal is not that, and is
+     * shown.
+     *
+     * Only this. A Worker that will not mint, a network that is not there and
+     * a session that fails once it is running are all reported as they were:
+     * none of them is improved by asking again, and the last of them would
+     * mean a conversation restarting itself halfway through.
+     */
+    private fun refused(why: String) {
+        if (retried || !running.get()) {
+            fail(why)
+            return
+        }
+        retried = true
+        Log.i(TAG, "call: refused before the session began ($why), trying once more")
+
+        // The attempt number is what the old socket's callbacks check, so
+        // whatever it still has to say after this is ignored.
+        attempt += 1
+        val old = socket
+        socket = null
+        runCatching { old?.cancel() }
+        RecorderService.audioTap = null
+        refresh()
+        connect()
     }
 
     override fun stop() {
@@ -221,13 +274,23 @@ class RealtimeCall(
             .addHeader("Authorization", "Bearer " + session.getString("client_secret"))
             .build()
 
+        // Checked by every callback below. A reference to the socket would not
+        // do: these can fire before the assignment that would hold it returns.
+        val mine = attempt
+
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                if (!running.get()) {
+                if (!running.get() || mine != attempt) {
                     ws.close(1000, "done")
                     return
                 }
-                speaker.start()
+                // Once per call, not once per attempt: starting the speaker
+                // again would take the in-call volume for the one to put back.
+                if (!opened) {
+                    opened = true
+                    speaker.start()
+                    armTimers(maxSeconds)
+                }
                 RecorderService.audioTap = { buffer, count -> feed(buffer, count) }
                 lastVoiceAt = System.currentTimeMillis()
                 awaitingSince = lastVoiceAt
@@ -237,18 +300,27 @@ class RealtimeCall(
                         put("response", JSONObject().put("instructions", GREETING))
                     }.toString(),
                 )
-                armTimers(maxSeconds)
                 refresh()
             }
 
-            override fun onMessage(ws: WebSocket, text: String) = handle(text)
+            override fun onMessage(ws: WebSocket, text: String) {
+                if (mine == attempt) handle(text)
+            }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (mine != attempt) return
                 Log.w(TAG, "call socket failed", t)
-                fail(if (response != null) "接続できません (${response.code})" else "接続が切れました")
+                when {
+                    // Refused at the door rather than after it: the same thing
+                    // as an error before the session, by another route.
+                    response != null && !live -> refused("接続できません (${response.code})")
+                    response != null -> fail("接続できません (${response.code})")
+                    else -> fail("接続が切れました")
+                }
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (mine != attempt) return
                 // The far side hung up — the key expired, or the session hit a
                 // limit of its own. Not a failure worth a number on screen.
                 if (running.compareAndSet(true, false)) {
@@ -329,10 +401,40 @@ class RealtimeCall(
                 refresh()
             }
 
-            type == "error" -> Log.w(TAG, "call error: " + message.opt("error"))
+            // The session has said it exists. From here on an error is about
+            // one request, not about the call.
+            type == "session.created" -> live = true
+
+            type == "error" -> {
+                val error = message.optJSONObject("error")
+                Log.w(TAG, "call error: $error")
+                // Before the session exists, an error is the call being turned
+                // away — a key OpenAI will not accept, most often. The socket
+                // stays open for a while afterwards and says nothing more, so
+                // waiting for it to drop left the screen on "connecting" for
+                // twelve seconds before admitting what it already knew. Dealt
+                // with at once instead; see [refused].
+                //
+                // After that, errors are ordinary: cancelling a reply that had
+                // already finished is one, and it must not end a conversation.
+                if (!live) refused(refusal(error))
+            }
 
             else -> if (seen.add(type)) Log.i(TAG, "call event: $type")
         }
+    }
+
+    /**
+     * What to show when the session is refused before it starts.
+     *
+     * The message is OpenAI's own and in English; the first words of it are
+     * what tells a bad key from a model that has been renamed, so they are
+     * shown rather than replaced with something that reads better and says
+     * less. Short, because it shares a line with the state.
+     */
+    private fun refusal(error: JSONObject?): String {
+        val said = error?.optString("message").orEmpty().trim()
+        return if (said.isEmpty()) "OpenAI に断られました" else "OpenAI: " + said.take(40)
     }
 
     /**
@@ -350,6 +452,8 @@ class RealtimeCall(
     }
 
     // ------------------------------------------------------------ control ---
+
+    override fun setVolume(level: Int) = speaker.setLevel(level)
 
     override fun interrupt() {
         if (!running.get()) return

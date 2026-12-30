@@ -51,6 +51,14 @@ interface CallEngine {
      */
     fun interrupt()
 
+    /**
+     * The media volume to speak at, on the platform's own scale.
+     *
+     * Takes effect at once if the device is talking, and applies to everything
+     * said afterwards. The engine does not remember it; the screen does.
+     */
+    fun setVolume(level: Int)
+
     /** How long the call has lasted, for the log. */
     val seconds: Int
 }

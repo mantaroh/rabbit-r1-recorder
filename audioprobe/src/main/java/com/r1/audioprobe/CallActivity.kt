@@ -23,8 +23,8 @@ import android.widget.TextView
  *
  * The chat is a thing you read and this is a thing you listen to, which is why
  * they are two screens. Nothing here needs holding down, nothing needs reading
- * to be used, and the three things a person can do each have one control: speak
- * to talk, tap to cut in, the centre key to hang up.
+ * to be used, and the things a person can do each have one control: speak to
+ * talk, tap to cut in, turn the wheel for volume, the centre key to hang up.
  *
  * Like the interpreter, it exists only while it is the thing on screen. A
  * session billed by the minute that outlives the screen showing it is the kind
@@ -33,9 +33,14 @@ import android.widget.TextView
  *
  * What is on the other end is a [CallEngine], and there are two: a live OpenAI
  * session that answers at once and knows nothing, and the Hermes agent, which
- * takes a few seconds and has its memory and its tools. The wheel swaps between
- * them, the way it swaps direction on the interpreter, and for the same reason
- * swapping means hanging up and dialling again.
+ * takes a few seconds and has its memory and its tools. Tapping the title swaps
+ * between them, and swapping means hanging up and dialling again.
+ *
+ * The wheel used to do the swapping and now does the volume. Volume is touched
+ * on most calls and the other end is changed on few, so the control that is
+ * always under a thumb goes to the first. It also takes the sting out of the
+ * wheel's habit of falling back one detent on its own: that used to hang up a
+ * conversation, and now it is one step of loudness.
  */
 class CallActivity : Activity() {
 
@@ -59,7 +64,15 @@ class CallActivity : Activity() {
 
         const val MODE_REALTIME = "realtime"
         const val MODE_HERMES = "hermes"
+
+        /** How long the volume stays on screen after the wheel stops. */
+        const val METER_MS = 1_500L
     }
+
+    private lateinit var meter: TextView
+    private var volume = 10
+    private var maxVolume = 15
+    private val hideMeter = Runnable { meter.text = "" }
 
     private lateinit var title: TextView
 
@@ -102,7 +115,12 @@ class CallActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         setContentView(buildUi())
-        mode = if (UploadSettings(this).callMode == MODE_HERMES) MODE_HERMES else MODE_REALTIME
+        val saved = UploadSettings(this)
+        mode = if (saved.callMode == MODE_HERMES) MODE_HERMES else MODE_REALTIME
+        maxVolume = getSystemService(android.media.AudioManager::class.java)
+            ?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+            ?.takeIf { it > 0 } ?: 15
+        volume = saved.callVolume.coerceIn(1, maxVolume)
         begin()
     }
 
@@ -113,7 +131,8 @@ class CallActivity : Activity() {
     }
 
     private fun begin() {
-        title.text = if (mode == MODE_HERMES) "通話 · Hermes" else "通話 · Realtime"
+        // The arrows are the only sign that the title is a control.
+        title.text = if (mode == MODE_HERMES) "通話 · Hermes ⇄" else "通話 · Realtime ⇄"
         saidText.setLength(0)
         said.text = ""
         heard.text = ""
@@ -165,9 +184,16 @@ class CallActivity : Activity() {
                 tts = HermesTts(hermes),
                 onState = onState,
                 onLine = onLine,
+                volume = volume,
             )
         } else {
-            RealtimeCall(context = this, settings = settings, onState = onState, onLine = onLine)
+            RealtimeCall(
+                context = this,
+                settings = settings,
+                onState = onState,
+                onLine = onLine,
+                volume = volume,
+            )
         }.also { it.start() }
     }
 
@@ -183,6 +209,7 @@ class CallActivity : Activity() {
     private fun end() {
         hangUp()
         main.removeCallbacks(close)
+        main.removeCallbacks(hideMeter)
         RecorderService.callActive = false
 
         if (startedRecorder) {
@@ -205,13 +232,29 @@ class CallActivity : Activity() {
             setTextColor(ORANGE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTypeface(null, Typeface.BOLD)
+            // The whole row, not just the words: it is the only thing on this
+            // screen that has to be aimed at.
+            setPadding(0, dp(2), 0, dp(6))
+            setOnClickListener { swap() }
+            // Clickable makes a view focusable, and a focused view takes the
+            // centre key before the Activity sees it — which would turn "hang
+            // up" into "call the other one". Touch only.
+            isFocusable = false
         }
         // Large, because it is the one line that answers "may I speak now".
         status = TextView(this).apply {
             setTextColor(DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(2), 0, dp(10))
+            setPadding(0, 0, 0, dp(2))
+        }
+        // Empty except for a moment after the wheel turns. It keeps its line
+        // either way, so the caption below does not jump when it appears.
+        meter = TextView(this).apply {
+            setTextColor(DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, 0, 0, dp(6))
+            maxLines = 1
         }
         said = TextView(this).apply {
             setTextColor(INK)
@@ -231,10 +274,11 @@ class CallActivity : Activity() {
 
         column.addView(title, wide())
         column.addView(status, wide())
+        column.addView(meter, wide())
         column.addView(said, wide())
         column.addView(heard, wide())
         column.addView(TextView(this).apply {
-            text = "タップで割り込み\nホイールで相手を切替\n中央キーで終了"
+            text = "タップで割り込み\nホイールで音量\n中央キーで終了"
             setTextColor(DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.CENTER_HORIZONTAL
@@ -302,7 +346,28 @@ class CallActivity : Activity() {
     }
 
     /**
-     * The wheel: hang up, and call the other one.
+     * One turn of the wheel: one step of volume, up or down.
+     *
+     * Stops at 1 rather than at silence, and at whatever the platform calls
+     * full. The level is saved as it changes, so the next call — to either end
+     * — starts where this one was left. It is shown for a moment and then
+     * taken away again: a number nobody is changing is not worth a line.
+     */
+    private fun turn(by: Int) {
+        val next = (volume + by).coerceIn(1, maxVolume)
+        if (next != volume) {
+            volume = next
+            UploadSettings(this).callVolume = next
+            engine?.setVolume(next)
+            metrics.write("call", mapOf("state" to "volume", "level" to next))
+        }
+        meter.text = "音量 " + "▮".repeat(volume) + "▯".repeat(maxVolume - volume)
+        main.removeCallbacks(hideMeter)
+        main.postDelayed(hideMeter, METER_MS)
+    }
+
+    /**
+     * A tap on the title: hang up, and call the other one.
      *
      * A new call rather than a change in place, because the two have nothing
      * in common past the screen — a different socket, a different host, a
@@ -322,7 +387,10 @@ class CallActivity : Activity() {
 
     // -------------------------------------------------------------- input ---
 
-    /** A tap cuts in. Anywhere: nobody aims at a 240 dp panel mid-sentence. */
+    /**
+     * A tap cuts in. Anywhere but the title, which takes its own taps before
+     * they get here: nobody aims at a 240 dp panel mid-sentence.
+     */
     override fun onTouchEvent(event: MotionEvent?): Boolean {
         if (event?.action == MotionEvent.ACTION_DOWN) {
             engine?.interrupt()
@@ -332,8 +400,7 @@ class CallActivity : Activity() {
     }
 
     /**
-     * The centre key hangs up, and the wheel swaps who is on the other end.
-     * Either direction: there are two, so there is no order to them.
+     * The centre key hangs up, and the wheel is the volume: up is louder.
      *
      * The side button is left alone. It belongs to the launcher and to
      * KeyService before it belongs to any window, and a call that ended every
@@ -345,11 +412,8 @@ class CallActivity : Activity() {
             true
         }
 
-        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-            // Held, the wheel repeats. One turn is one swap.
-            if (event == null || event.repeatCount == 0) swap()
-            true
-        }
+        KeyEvent.KEYCODE_DPAD_UP -> { turn(1); true }
+        KeyEvent.KEYCODE_DPAD_DOWN -> { turn(-1); true }
 
         else -> super.onKeyDown(keyCode, event)
     }

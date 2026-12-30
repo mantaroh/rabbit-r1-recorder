@@ -33,6 +33,7 @@ class UploadSettings(context: Context) {
         private const val KEY_OPUS = "opus"
         private const val KEY_INTERPRET_TARGET = "interpret_target"
         private const val KEY_CALL_MODE = "call_mode"
+        private const val KEY_CALL_VOLUME = "call_volume"
         private const val KEY_NUDGE = "nudge"
         private const val KEY_AVATAR = "avatar"
 
@@ -197,6 +198,19 @@ class UploadSettings(context: Context) {
     var callMode: String
         get() = prefs.getString(KEY_CALL_MODE, "realtime").orEmpty()
         set(v) = prefs.edit().putString(KEY_CALL_MODE, v.trim()).apply()
+
+    /**
+     * How loud 通話 last was, on the media stream's own scale (15 at the top on
+     * this device).
+     *
+     * One number for both engines. Ten to begin with: between the 5 the device
+     * sits at, which is too quiet to follow a sentence across a desk, and the
+     * maximum the first version of 通話 borrowed from 声かけ, which was chosen
+     * for filling a room and is a lot for a conversation held at arm's length.
+     */
+    var callVolume: Int
+        get() = prefs.getInt(KEY_CALL_VOLUME, 10)
+        set(v) = prefs.edit().putInt(KEY_CALL_VOLUME, v).apply()
 
     /**
      * Whether the device may start a conversation of its own.
