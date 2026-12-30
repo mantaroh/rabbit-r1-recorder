@@ -31,7 +31,11 @@ import android.widget.TextView
  * of thing discovered on an invoice, so leaving ends it — and so does silence,
  * and so does the ceiling, both of which belong to the engine.
  *
- * What is on the other end is a [CallEngine]. There is one today.
+ * What is on the other end is a [CallEngine], and there are two: a live OpenAI
+ * session that answers at once and knows nothing, and the Hermes agent, which
+ * takes a few seconds and has its memory and its tools. The wheel swaps between
+ * them, the way it swaps direction on the interpreter, and for the same reason
+ * swapping means hanging up and dialling again.
  */
 class CallActivity : Activity() {
 
@@ -45,13 +49,34 @@ class CallActivity : Activity() {
 
         /** How long the last state stays up before the screen closes itself. */
         const val CLOSE_AFTER_MS = 2_500L
+
+        /**
+         * The same, after a failure. Longer, because the remembered engine may
+         * be the one that is down — and then the only way to reach the other is
+         * the wheel, on this screen, before it closes.
+         */
+        const val CLOSE_AFTER_FAILURE_MS = 8_000L
+
+        const val MODE_REALTIME = "realtime"
+        const val MODE_HERMES = "hermes"
     }
+
+    private lateinit var title: TextView
 
     private lateinit var status: TextView
     private lateinit var said: TextView
     private lateinit var heard: TextView
 
     private var engine: CallEngine? = null
+    private var mode = MODE_REALTIME
+
+    /**
+     * Bumped for every engine started. A stopped engine still reports that it
+     * has closed, and without this the report from the one just replaced would
+     * close the screen on the one replacing it.
+     */
+    private var generation = 0
+    private val close = Runnable { if (!isFinishing) finish() }
     private val saidText = StringBuilder()
     private val main = Handler(Looper.getMainLooper())
     private lateinit var metrics: Metrics
@@ -77,6 +102,7 @@ class CallActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         setContentView(buildUi())
+        mode = if (UploadSettings(this).callMode == MODE_HERMES) MODE_HERMES else MODE_REALTIME
         begin()
     }
 
@@ -87,10 +113,21 @@ class CallActivity : Activity() {
     }
 
     private fun begin() {
+        title.text = if (mode == MODE_HERMES) "通話 · Hermes" else "通話 · Realtime"
+        saidText.setLength(0)
+        said.text = ""
+        heard.text = ""
+
         val settings = UploadSettings(this)
-        if (!settings.isConfigured) {
-            show("送信先が未設定です")
-            closeSoon()
+        val hermes = com.r1.hermes.Settings(this)
+        val missing = when {
+            mode == MODE_REALTIME && !settings.isConfigured -> "送信先が未設定です"
+            mode == MODE_HERMES && !hermes.isConfigured -> "Hermes が未設定です"
+            else -> null
+        }
+        if (missing != null) {
+            show(missing)
+            closeSoon(CLOSE_AFTER_FAILURE_MS)
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -98,7 +135,7 @@ class CallActivity : Activity() {
         ) {
             show("マイクの許可がありません")
             Recorder.ensurePermissions(this)
-            closeSoon()
+            closeSoon(CLOSE_AFTER_FAILURE_MS)
             return
         }
 
@@ -108,21 +145,45 @@ class CallActivity : Activity() {
         }
         RecorderService.callActive = true
 
-        metrics.write("call", mapOf("state" to "start", "engine" to "realtime"))
-        engine = RealtimeCall(
-            context = this,
-            settings = settings,
-            onState = { state, detail -> main.post { render(state, detail) } },
-            onLine = { line -> main.post { caption(line) } },
-        ).also { it.start() }
+        generation += 1
+        val mine = generation
+        val onState: (CallEngine.State, String?) -> Unit = { state, detail ->
+            main.post { if (mine == generation) render(state, detail) }
+        }
+        val onLine: (CallEngine.Line) -> Unit = { line ->
+            main.post { if (mine == generation) caption(line) }
+        }
+
+        metrics.write("call", mapOf("state" to "start", "engine" to mode))
+        engine = if (mode == MODE_HERMES) {
+            HermesCall(
+                context = this,
+                settings = hermes,
+                // Both on the Hermes host today. Either can be swapped for
+                // something else that fits the interface; see HermesSpeech.kt.
+                stt = HermesStt(hermes),
+                tts = HermesTts(hermes),
+                onState = onState,
+                onLine = onLine,
+            )
+        } else {
+            RealtimeCall(context = this, settings = settings, onState = onState, onLine = onLine)
+        }.also { it.start() }
+    }
+
+    /** Hangs up, without touching what the call borrowed from the recorder. */
+    private fun hangUp() {
+        val live = engine ?: return
+        engine = null
+        generation += 1
+        live.stop()
+        metrics.write("call", mapOf("state" to "end", "engine" to mode, "seconds" to live.seconds))
     }
 
     private fun end() {
-        val live = engine ?: return
-        engine = null
-        live.stop()
+        hangUp()
+        main.removeCallbacks(close)
         RecorderService.callActive = false
-        metrics.write("call", mapOf("state" to "end", "seconds" to live.seconds))
 
         if (startedRecorder) {
             startedRecorder = false
@@ -139,7 +200,7 @@ class CallActivity : Activity() {
             setPadding(dp(16), dp(12), dp(16), dp(10))
         }
 
-        val title = TextView(this).apply {
+        title = TextView(this).apply {
             text = "通話"
             setTextColor(ORANGE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
@@ -173,7 +234,7 @@ class CallActivity : Activity() {
         column.addView(said, wide())
         column.addView(heard, wide())
         column.addView(TextView(this).apply {
-            text = "タップで割り込み\n中央キーで終了"
+            text = "タップで割り込み\nホイールで相手を切替\n中央キーで終了"
             setTextColor(DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.CENTER_HORIZONTAL
@@ -200,7 +261,11 @@ class CallActivity : Activity() {
         if (state == CallEngine.State.FAILED) {
             metrics.write("call", mapOf("state" to "failed", "detail" to detail))
         }
-        if (state == CallEngine.State.CLOSED || state == CallEngine.State.FAILED) closeSoon()
+        when (state) {
+            CallEngine.State.CLOSED -> closeSoon(CLOSE_AFTER_MS)
+            CallEngine.State.FAILED -> closeSoon(CLOSE_AFTER_FAILURE_MS)
+            else -> Unit
+        }
     }
 
     private fun show(text: String, lit: Boolean = false) {
@@ -231,8 +296,28 @@ class CallActivity : Activity() {
      * A finished call left lit on a desk is a screen that looks as though it is
      * still listening.
      */
-    private fun closeSoon() {
-        main.postDelayed({ if (!isFinishing) finish() }, CLOSE_AFTER_MS)
+    private fun closeSoon(afterMs: Long) {
+        main.removeCallbacks(close)
+        main.postDelayed(close, afterMs)
+    }
+
+    /**
+     * The wheel: hang up, and call the other one.
+     *
+     * A new call rather than a change in place, because the two have nothing
+     * in common past the screen — a different socket, a different host, a
+     * different idea of whose turn it is. The choice is remembered, and it is
+     * remembered at the moment it is made rather than once the call connects:
+     * somebody who turns to an engine that is down and turns back should land
+     * where they turned back to.
+     */
+    private fun swap() {
+        main.removeCallbacks(close)
+        hangUp()
+        mode = if (mode == MODE_HERMES) MODE_REALTIME else MODE_HERMES
+        UploadSettings(this).callMode = mode
+        show("接続中…")
+        begin()
     }
 
     // -------------------------------------------------------------- input ---
@@ -247,8 +332,8 @@ class CallActivity : Activity() {
     }
 
     /**
-     * The centre key hangs up. The wheel does nothing, and is swallowed so that
-     * it does nothing on purpose rather than moving a focus nobody can see.
+     * The centre key hangs up, and the wheel swaps who is on the other end.
+     * Either direction: there are two, so there is no order to them.
      *
      * The side button is left alone. It belongs to the launcher and to
      * KeyService before it belongs to any window, and a call that ended every
@@ -260,7 +345,11 @@ class CallActivity : Activity() {
             true
         }
 
-        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> true
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+            // Held, the wheel repeats. One turn is one swap.
+            if (event == null || event.repeatCount == 0) swap()
+            true
+        }
 
         else -> super.onKeyDown(keyCode, event)
     }

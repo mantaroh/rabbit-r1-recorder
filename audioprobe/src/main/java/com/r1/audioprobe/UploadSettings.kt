@@ -32,6 +32,7 @@ class UploadSettings(context: Context) {
         private const val KEY_VOICE_RECOGNITION = "voice_recognition"
         private const val KEY_OPUS = "opus"
         private const val KEY_INTERPRET_TARGET = "interpret_target"
+        private const val KEY_CALL_MODE = "call_mode"
         private const val KEY_NUDGE = "nudge"
         private const val KEY_AVATAR = "avatar"
 
@@ -184,6 +185,18 @@ class UploadSettings(context: Context) {
     var interpretTarget: String
         get() = prefs.getString(KEY_INTERPRET_TARGET, "en").orEmpty()
         set(v) = prefs.edit().putString(KEY_INTERPRET_TARGET, v.trim()).apply()
+
+    /**
+     * Who 通話 last talked to: "realtime" or "hermes".
+     *
+     * Remembered because the two are chosen for different reasons and a person
+     * tends to want the same one twice running. Anything unrecognised reads as
+     * the default, which is the one that needs nothing but this app's own
+     * upload target to work.
+     */
+    var callMode: String
+        get() = prefs.getString(KEY_CALL_MODE, "realtime").orEmpty()
+        set(v) = prefs.edit().putString(KEY_CALL_MODE, v.trim()).apply()
 
     /**
      * Whether the device may start a conversation of its own.
